@@ -106,7 +106,7 @@ typedef struct { int id, format; uint64_t addr, bytes; uint32_t elems; vka_fmt f
 static int tb_of(int id, tb_t *t) {
     if (!vka_tex_id_buffer(id, &t->addr, &t->elems, &t->format) || !t->elems) return 0;
     if (!vka_fmt_of(t->format, &t->f)) return 0;   // (logged by vka_fmt_of)
-    if (t->f.bw != 1 || t->f.bh != 1 || t->f.kind >= 3 || !t->f.bpb) { VRED_ONCE("buffer texture of NVN format %#x: not a plain colour format, not bound", t->format); return 0; }
+    if (t->f.bc_dec || t->f.bw != 1 || t->f.bh != 1 || t->f.kind >= 3 || !t->f.bpb) { VRED_ONCE("buffer texture of NVN format %#x: not a plain colour format, not bound", t->format); return 0; }
     t->id = id; t->bytes = (uint64_t)t->elems * t->f.bpb;
     return 1;
 }
@@ -724,7 +724,7 @@ void vka_tbuf_touch_recs(const vka_tbuf_touch_rec *recs, int n, uint64_t cur_fra
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < n; i++) {
         vka_fmt f;
-        if (!recs[i].elems || !vka_fmt_of(recs[i].format, &f) || f.bw != 1 || f.bh != 1 || f.kind >= 3 || !f.bpb) continue;
+        if (!recs[i].elems || !vka_fmt_of(recs[i].format, &f) || f.bc_dec || f.bw != 1 || f.bh != 1 || f.kind >= 3 || !f.bpb) continue;
         uint8_t dim = pool_flt ? 1u : (uint8_t)(1 | (f.kind == 2 ? DMSH_VK_DIM_SINT : f.kind == 1 ? DMSH_VK_DIM_UINT : 0));
         VkFormat vfmt = tbuf_view_fmt(f.view, dim);
         tb_t t = {.addr = recs[i].addr, .elems = recs[i].elems, .format = recs[i].format};

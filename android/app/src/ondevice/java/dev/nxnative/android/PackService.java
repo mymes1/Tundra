@@ -479,6 +479,10 @@ public final class PackService extends Service {
             return null;
         }
         File od = j.dir(), dump = j.dump(), pack = j.pack();
+        // Python's existing nup/romfs readers intentionally have no console-key material. When Java opened an encrypted NSP/XCI, bridge its complete
+        // package tree into private app storage once, then run the unchanged packer and shader tools against ordinary folders. Plain .nsp/.xci and .nup
+        // keep their existing descriptor/zero-copy path.
+        dump = Nup.materializeForTools(dump, new File(od, "decrypted-source"));
         String v = String.valueOf(j.version());
         // The update's RomFS and main: folders of the dump, or (a .nup) <file>.nup:update/<version>/romfs and …/exefs/main (base/… for version 0), which the
         // tools take where they take the folders (android/NUP.md "Naming a package"); the dump itself goes to pack_android.py as it is, folder or .nup

@@ -133,7 +133,7 @@
     <string name="home_pick_pack_folder">Pick pack folder</string>
     <string name="home_pick_the_pack_folder_android">Pick the pack folder (android-pack, with pack.tsv)</string>
     <string name="home_pick_your_dump_folder_with">Pick your dump folder (with base/, and updates/ if any)</string>
-    <string name="home_pick_your_game_s_nup">Pick your game\'s .nup or .nsp file</string>
+    <string name="home_pick_your_game_s_nup">Pick your game\'s .nup, .nsp or .xci file</string>
     <string name="home_play_anyway">Play anyway</string>
     <string name="home_ported_from_eden_gpl_3">Ported from Eden (GPL-3.0-or-later). Lossless.dll is yours; it is never part of the app.</string>
     <string name="home_reading_the_game_files">Reading the game files…</string>
@@ -197,6 +197,12 @@
     <string name="settings_showing_the_rows_made_for">Showing the rows made for testing: Advanced resolution, Upscaler and Dynamic resolution</string>
     <string name="settings_starting">Starting…</string>
     <string name="settings_storage">Storage</string>
+    <string name="settings_switch_keys">Switch keys</string>
+    <string name="settings_switch_keys_pick_hint">Pick your own prod.keys; import title.keys afterward too when a container needs a rights-ID title key.</string>
+    <string name="settings_no_prod_keys">No Switch keys imported</string>
+    <string name="settings_prod_keys_imported">%1$d key entries imported (stored privately on this phone)</string>
+    <string name="settings_prod_keys_malformed">Stored Switch keys are malformed</string>
+    <string name="settings_prod_keys_import_failed">Could not import Switch key file: %1$s</string>
     <string name="settings_tester_settings">Tester settings</string>
     <string name="settings_the_launcher_did_not_accept">The launcher did not accept the shortcut.</string>
     <string name="settings_the_newest_log">The newest log</string>
@@ -335,12 +341,12 @@
     <string name="game_dlc">DLC</string>
     <string name="game_dlc_none">None</string>
     <string name="game_dlc_on_of">%1$d of %2$d on</string>
-    <string name="game_dlc_note">Add-on content from the game dump or imported .nsp / .nup files.</string>
-    <string name="game_dlc_import">Import DLC (.nsp / .nup)…</string>
+    <string name="game_dlc_note">Add-on content from the game dump or imported .nsp / .nup / .xci files.</string>
+    <string name="game_dlc_import">Import DLC (.nsp / .nup / .xci)…</string>
     <string name="game_dlc_turn_on">Turn on</string>
     <string name="game_dlc_turn_off">Turn off</string>
     <string name="game_dlc_remove">Remove imported file</string>
-    <string name="game_dlc_not_for_game">Not a valid DLC (.nsp / .nup) for this game.</string>
+    <string name="game_dlc_not_for_game">Not a valid DLC (.nsp / .nup / .xci) for this game.</string>
     <string name="game_dlc_added">Imported %1$s (%2$d add-on)</string>
     <string name="game_ram_saver_strong">RAM saver: Strong</string>
     <string name="game_ram_saver_strong_off">Same as RAM saver</string>
@@ -456,8 +462,8 @@
     <string name="game_fixed">Fixed</string>
     <string name="home_updates">Updates</string>
     <string name="home_a_folder_with_base_and">A folder (with base/, and updates/ if any)</string>
-    <string name="home_a_nup_file_or_an">A .nup file, or an NSP Box .nsp file</string>
-    <string name="home_a_nup_or_nsp_file">A .nup or .nsp file (used where it is)</string>
+    <string name="home_a_nup_file_or_an">A .nup, plaintext .nsp or plaintext .xci file</string>
+    <string name="home_a_nup_or_nsp_file">A .nup, .nsp or .xci file (used where it is)</string>
     <string name="home_allow_all_files_access">Allow All files access</string>
     <string name="prepare_a_zip_file_made_by">A .zip file (made by Export pack…)</string>
     <string name="prepare_a_pack_folder_with_pack">A pack folder (with pack.tsv and shaders/)</string>
@@ -486,6 +492,7 @@
     <string name="settings_turn_on">Turn on</string>
     <string name="home_cannot_use_this_file">Cannot use this file</string>
     <string name="home_cannot_use_this_nsp">Cannot use this NSP</string>
+    <string name="home_cannot_use_this_xci">Cannot use this XCI</string>
     <string name="common_remove">Remove</string>
     <string name="home_no_pack_for_the_switch">No pack for the Switch 2 Edition yet</string>
     <string name="home_game_file_gone">Game file gone</string>
@@ -558,8 +565,8 @@
     <!-- placeholders (MainActivity dialogs) -->
     <string name="settings_adb_control_warning">While it is on, adb, and any other app on this phone, can add games, start Prepare and install or pick a GPU driver through Polar\'s launcher, without asking you. A GPU driver is code that runs inside the game. Turn it on only while you use adb, then off again.</string>
     <string name="home_pick_dump_folder_again">Pick the dump folder of %1$s again</string>
-    <string name="err_no_game_in_folder">%1$s has no main.npdm (base/exefs/, updates/&lt;version&gt;/exefs/ or exefs/), no .nup file and no game folder in it. Pick the game\'s own folder, its .nup file, or the folder that holds your games.</string>
-    <string name="err_nup_rename">%1$s: rename it so that its name ends in ".nup" or ".nsp" (lower case); the game and the tools read only that name.</string>
+    <string name="err_no_game_in_folder">%1$s has no main.npdm (base/exefs/, updates/&lt;version&gt;/exefs/ or exefs/), no .nup/.nsp/.xci file and no game folder in it. Pick the game\'s own folder, its container file, or the folder that holds your games.</string>
+    <string name="err_nup_rename">%1$s: rename it so that its name ends in ".nup", ".nsp" or ".xci" (lower case); the game and the tools read only that name.</string>
     <string name="err_cannot_be_read">%1$s cannot be read. Check that All files access is on.</string>
     <string name="home_no_pack_found_for_this">No pack found for this %1$s, and it is not a dump Prepare can start from.</string>
     <string name="home_no_pack_for_this_what">No pack for this %1$s</string>
@@ -1286,8 +1293,8 @@
     <string name="err_no_game_with_title_id">"No game with title ID "</string>
     <string name="err_cannot_be_read_check_that">" cannot be read. Check that All files access is on."</string>
     <string name="err_is_not_there_the_frontend">" is not there (the frontend sent "</string>
-    <string name="err_rename_it_so_that_its">: rename it so that its name ends in \".nup\" or \".nsp\" (lower case); the game and the tools read only that name.</string>
-    <string name="err_the_frontend_sent_no_game">The frontend sent no game: send the .nup (or the game folder) as the intent\'s data, or the extra \"game\" with its path.</string>
+    <string name="err_rename_it_so_that_its">: rename it so that its name ends in \".nup\", \".nsp\" or \".xci\" (lower case); the game and the tools read only that name.</string>
+    <string name="err_the_frontend_sent_no_game">The frontend sent no game: send the .nup, .nsp or .xci (or the game folder) as the intent\'s data, or the extra \"game\" with its path.</string>
     <string name="err_which_is_not_a_file">, which is not a file on this phone\'s storage by a path the app can read. Set the frontend to send the file\'s path, or its storage (SAF) URI from the phone\'s own storage.</string>
     <string name="err_the_frontend_sent">"The frontend sent "</string>
     <string name="ready_gib_android_sdk">" GiB; Android SDK "</string>
