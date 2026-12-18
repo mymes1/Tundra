@@ -152,7 +152,8 @@ static int fmt_of_slow(int nf, vka_fmt *o) {
         }
         bpb = bc.output_bpp; bw = bh = 1; bc_dec = bc.kind;
         static _Atomic uint64_t logged;
-        if (!(__atomic_fetch_or(&logged, 1ull << ((unsigned)nf & 63), __ATOMIC_RELAXED) >> ((unsigned)nf & 63) & 1))
+        unsigned bit = (unsigned)nf & 63;
+        if (!(atomic_fetch_or_explicit(&logged, 1ull << bit, memory_order_relaxed) >> bit & 1))
             VLOG("NVN BC format %#x: textureCompressionBC is unavailable; CPU decoder uses VkFormat %d (%u bytes/texel)", nf, e.vk, bc.output_bpp);
     }
     if (e.vk == VK_FORMAT_D24_UNORM_S8_UINT && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -414,7 +415,9 @@ static int same_shape(const vka_img *a, const tex_t *t, const vka_fmt *f, int le
     if (lv && lw) return 1;
     if (!learn) return 0;
     pthread_mutex_lock(&g_vlmu);   // (under g_tmu: the order vka_view takes them in)
-    int learned = (!lv && vl_learn(a->f.vk, f->vk, a->w, a->h)) | (!lw && f->view != f->vk && vl_learn(a->f.vk, f->view, a->w, a->h));
+    int learned = 0;
+    if (!lv && vl_learn(a->f.vk, f->vk, a->w, a->h)) learned = 1;
+    if (!lw && f->view != f->vk && vl_learn(a->f.vk, f->view, a->w, a->h)) learned = 1;
     pthread_mutex_unlock(&g_vlmu);
     static struct { VkFormat a, b; } seen[16]; static int ns; int k = 0;   // (under g_tmu)
     while (k < ns && !(seen[k].a == a->f.vk && seen[k].b == f->vk)) k++;
@@ -2457,7 +2460,7 @@ static vka_img *bc_storage_alias(vka_img *bc, int cls, VkCommandBuffer cb) {
         bc_alias_drop(bc);   // the image was remade (or the shader asks for another class): the old alias is stale
     }
     tex_t t = {0};
-    t.serial = bc->serial; t.mem = bc->mem; t.d = bc->d;
+    t.serial = bc->serial; t.mem = (uint8_t *)bc->mem; t.d = bc->d;
     t.d.format = fmt; t.d.flags = NVN_TEXTURE_FLAGS_IMAGE; t.d.samples = 1;
     t.d.width = aw; t.d.height = ah; t.d.stride = 0; t.d.pkg_layout = 0;
     nvn_tex_layout(&t.d, &t.L);
@@ -4026,7 +4029,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     if ((im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && listed) return 1;
     if (im->par || im->nkids) { VRED_ONCE("texture serial %llu: a level child or its parent bound as a shader image needs remaking with storage use, which they do not take (vka_tex.c level_child): the binding reads as unbound", (unsigned long long)im->serial); return 0; }
     if (!cb || !storage_able(im, need) || im->holds > 1) return 0;
-    tex_t t = {0}; t.serial = im->serial; t.mem = im->mem; t.d = im->d; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; t.L = im->L;
+    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; t.L = im->L;
     vka_img *n = img_create(&t, &im->f, im->base);
     if (!n) return 0;
     if (need && !img_lists(n, need)) {   // the pair is not in the table (full, or DM_VK_VIEW_LEARN=0): the image stays as it is
