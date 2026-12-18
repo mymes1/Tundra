@@ -12,7 +12,7 @@ import java.util.Map;
 import java.util.Random;
 
 /**
- * The launcher's .nup reading on the JVM (no Android): Nup (superblock, TOC SHA-256, packages, tree, file reads), Zstd (the frame decoder), the selector names,
+ * The launcher's .nup reading on the JVM (no Android): Nup (superblock, TOC SHA-256, packages, tree, file reads and raw/zstd materialization), Zstd (the frame decoder), the selector names,
  * and Pack's DM_ROMFS and DM_AOC_DIR links for a .nup game and a folder game. Compiled with Nup.java, Zstd.java, Pack.java, Profile.java and a stub BuildConfig
  * (NX_PROFILES, NX_DMSH_VK_CHAIN). The fixtures are made by dm/tools/nup_pack.py, a second implementation written from the spec:
  * <ul>
@@ -142,10 +142,12 @@ public final class NupJvmTest {
         dump(d);
         File raw = pack(repo, d, new File(t, "game-raw.nup"), "python3", true);
         reader(raw, d, true);
+        materialize(raw, d, new File(t, "materialized-raw"), true);
         damage(raw, t);
         if (args.length > 2) {
             File z = pack(repo, d, new File(t, "game-zstd.nup"), args[2], false);
             reader(z, d, false);
+            materialize(z, d, new File(t, "materialized-zstd"), false);
             packRows(z, t);
         }
         packRows(raw, t);
@@ -265,6 +267,16 @@ public final class NupJvmTest {
         check(x.lookup(ao, "exefs/main") == null, tag + "addon has no exefs");
         Nup q = Nup.peek(nup);
         check(q.packages.size() == 3 && q.base() != null, tag + "peek");
+    }
+
+    /** The on-device bridge uses the same raw and zstd materializer as encrypted-container preparation; normal NUP files exercise its hash and size checks too. */
+    static void materialize(File nup, File dump, File out, boolean raw) throws IOException {
+        Nup x = Nup.open(nup);
+        x.materializePackage(x.base(), out);
+        for (String f : new String[] {"exefs/main", "romfs/System/mixed.bin", "romfs/Pack/Actor/b.txt", "romfs/empty.bin"}) {
+            File got = new File(out, f), want = new File(dump, "base/" + f);
+            check(got.isFile() && Arrays.equals(bytes(got), bytes(want)), nup.getName() + ": materialized " + f + " " + (raw ? "raw" : "zstd"));
+        }
     }
 
     /** An NSO's build ID as DumpCheck.nsoBuildId writes it (DumpCheck is not in the JVM test: it uses android.os.StatFs) */

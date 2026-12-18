@@ -167,17 +167,17 @@ final class PackFind {
      * base package (an update or DLC of its own) beside a .nup of its game that has one. A .nup with a base package stands for itself, whatever else is beside it
      */
     private static boolean companion(File f, File[] folder) {
-        boolean nup = f.getName().endsWith(Nup.EXT);
-        if (!nup && !f.getName().endsWith(Nup.EXT_NSP)) return false;
+        boolean completeContainer = f.getName().endsWith(Nup.EXT) || f.getName().endsWith(Nup.EXT_XCI);
+        if (!completeContainer && !f.getName().endsWith(Nup.EXT_NSP)) return false;
         try {
             Nup me = Nup.peek(f);
-            if (nup && me.base() != null) return false;
+            if (completeContainer && me.base() != null) return false;
             Nup.Pkg mine = me.newest();
-            if (mine == null && !nup) return true;   // a DLC NSP: it belongs to a game beside it, or to none (then nothing is lost: it is no game)
+            if (mine == null && !completeContainer) return true;   // a DLC NSP: it belongs to a game beside it, or to none (then nothing is lost: it is no game)
             for (File g : folder) {
                 if (g.equals(f) || g.getName().startsWith(".") || !g.isFile()) continue;
-                boolean gnup = g.getName().endsWith(Nup.EXT);
-                if (!gnup && !g.getName().endsWith(Nup.EXT_NSP)) continue;
+                boolean gComplete = g.getName().endsWith(Nup.EXT) || g.getName().endsWith(Nup.EXT_XCI);
+                if (!gComplete && !g.getName().endsWith(Nup.EXT_NSP)) continue;
                 Nup o;
                 try { o = Nup.peek(g); } catch (IOException | RuntimeException e) { continue; }
                 Nup.Pkg p = o.newest();
@@ -190,7 +190,7 @@ final class PackFind {
                     continue;
                 }
                 if (p.titleId != mine.titleId) continue;   // another game
-                if (gnup || nup) { if (gnup && o.base() != null) return true; continue; }
+                if (gComplete || completeContainer) { if (gComplete && o.base() != null) return true; continue; }
                 if (p.version > mine.version || p.version == mine.version && g.getName().compareTo(f.getName()) < 0) return true;
             }
         } catch (IOException | RuntimeException e) {

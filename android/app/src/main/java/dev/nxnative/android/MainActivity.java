@@ -45,7 +45,7 @@ import java.util.Locale;
  * readable width, centered on a wide window. The activity handles rotation itself (configChanges), so a size change builds the page again (onConfigurationChanged).
  */
 public final class MainActivity extends Activity {
-    private static final int PICK_GAME = 1, PICK_PACK = 2, PICK_DLL = 3, PICK_DRIVER = 4, PICK_NUP = 5, PICK_NUP_HERE = 6;
+    private static final int PICK_GAME = 1, PICK_PACK = 2, PICK_DLL = 3, PICK_DRIVER = 4, PICK_NUP = 5, PICK_NUP_HERE = 6, PICK_KEYS = 7;
 
     private final List<Game> games = new ArrayList<>();
     private LinearLayout gameBox;   // the game cards (refresh)
@@ -688,6 +688,8 @@ public final class MainActivity extends Activity {
         advRow.value(AdvancedSettings.count(this, null) == 0 ? Tx.s(R.string.common_search_every_switch_each_starts) : Tx.n(R.plurals.common_n_set, AdvancedSettings.count(this, null), AdvancedSettings.count(this, null)));
         sys.addView(advRow.view);
         sys.addView(new Ui.Setting(this, "📁", Tx.s(R.string.common_folders), v -> Folders.dialog(this)).value(Tx.s(R.string.common_game_pack_and_save_folders)).chevron(this).view);
+        Ui.Setting keysRow = new Ui.Setting(this, "🔑", Tx.s(R.string.settings_switch_keys), v -> pickKeys()).value(keysLabel()).chevron(this);
+        sys.addView(keysRow.view);
         sys.addView(new Ui.Setting(this, "🧹", Tx.s(R.string.settings_storage), v -> StorageUi.dialog(this)).value(Tx.s(R.string.settings_remove_leftovers_and_old_files)).chevron(this).view);   // (StorageUi.java)
         // some phones stop or slow a background job once the screen is off (GitHub discussion 58): Home keeps the screen on while preparing (Ondevice), the service its wake lock
         sys.addView(new Ui.Setting(this, "🔆", Tx.s(R.string.settings_keep_the_screen_on_while), null).toggle(this, Prefs.keepScreenPreparing(this), (b, on) -> Prefs.keepScreenPreparing(this, on))
@@ -1717,6 +1719,33 @@ public final class MainActivity extends Activity {
      * The system file picker for a .nup; its document is turned into its /storage path (PathUtil.documentToPath), as a picked folder is. A document without such a path
      * (Recent, Downloads) is used where it is (PickedNup), so the picker asks for a lasting read permission too
      */
+    private String keysLabel() {
+        try {
+            SwitchKeys.KeySet k = SwitchKeysStore.load(this);
+            return k == null ? Tx.s(R.string.settings_no_prod_keys) : Tx.s(R.string.settings_prod_keys_imported, k.count());
+        } catch (IOException e) {
+            return Tx.s(R.string.settings_prod_keys_malformed);
+        }
+    }
+
+    private void pickKeys() {
+        Toast.makeText(this, Tx.s(R.string.settings_switch_keys_pick_hint), Toast.LENGTH_LONG).show();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(i, PICK_KEYS);
+    }
+
+    private void importKeys(Uri uri) {
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("the file picker returned no data");
+            SwitchKeys.KeySet k = SwitchKeysStore.importFile(this, in);
+            Toast.makeText(this, Tx.s(R.string.settings_prod_keys_imported, k.count()), Toast.LENGTH_LONG).show();
+            build();
+        } catch (IOException e) {
+            Toast.makeText(this, Tx.s(R.string.settings_prod_keys_import_failed, e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void pickNup() {
         Toast.makeText(this, Tx.s(R.string.home_pick_your_game_s_nup), Toast.LENGTH_LONG).show();
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
@@ -1731,6 +1760,7 @@ public final class MainActivity extends Activity {
         if (Covers.activityResult(this, request, result, data)) return;
         if (request == ReadinessActivity.REQUEST) { if (result == ReadinessActivity.FIX_DRIVER) GpuDriver.dialog(this, PICK_DRIVER); return; }   // its "Pick a GPU driver"
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_KEYS) { importKeys(data.getData()); return; }
         if (request == UsersUi.PICK_PHOTO) {   // a player's own picture
             if (usersEdit != null && !UsersUi.setPhoto(this, usersEdit, data.getData())) Toast.makeText(this, Tx.s(R.string.settings_that_picture_could_not_be_read), Toast.LENGTH_LONG).show();
             userChanged();
@@ -1854,7 +1884,10 @@ public final class MainActivity extends Activity {
         if (single) {
             Pick k = picks.get(0);
             if (k.error != null) {
-                if (k.plain != null) Ui.explain(this, Tx.s(R.string.home_cannot_use_this_nsp), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                if (k.plain != null) {
+                    int title = Nup.EXT_XCI.equals(Nup.extOf(k.game.getName())) ? R.string.home_cannot_use_this_xci : R.string.home_cannot_use_this_nsp;
+                    Ui.explain(this, Tx.s(title), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                }
                 else error(k.error);
                 return;
             }

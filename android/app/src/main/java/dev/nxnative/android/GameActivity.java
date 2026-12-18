@@ -912,10 +912,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             String romfs = pack.romfsPath(game);   // a folder's RomFS folder, or <file>.nup:<selector>/romfs (NUP.md)
             if (romfs == null) throw new IOException(Nup.isNup(game) ? game.getName() + " has no " + pack.romfsSelector() + " with a RomFS" : "no RomFS in " + game);
             if (readinessHold(id)) return;   // after the pack's own checks (a missing pack says so first), before the save is locked or anything is written
+            // The native host's old mount API accepts a folder or a raw NUP extent, not a Java decrypting view. For an encrypted NSP/XCI the launcher
+            // materialises only the selected RomFS into private temporary storage; identification, ExeFS, control and metadata still stay on Nup's
+            // random-access decrypting path. Plaintext containers keep their zero-copy mount path.
+            romfs = decryptedRomfsForHost(romfs, id);
             // A .nup used where it is (PickedNup): the host gets a descriptor of it, fd:<n>/<name>, wherever it would get the file's path (DM_ROMFS, the add-on links);
             // it stays open for this process's life, and the host duplicates it for each image it opens (nup_image.h)
             int nupFd = PickedNup.is(this, game.getPath()) ? PickedNup.detachedFd(this, game) : -1;
-            if (nupFd >= 0) romfs = PickedPath.forHost(romfs, game, nupFd);
+            if (nupFd >= 0 && Nup.parse(romfs) != null) romfs = PickedPath.forHost(romfs, game, nupFd);
             // The user's lines, read first: the paths the launcher sets cannot be changed by them (guard), but the test app's env-<id>.txt may name a test save folder (one game's file only: a global DM_SAVE would point every game at one save)
             List<String> user = new ArrayList<>(guard(AdvancedSettings.lines(this, id, PROTECTED), "Advanced", false));   // Settings > Advanced and the game's Advanced switches: before env.txt, so its lines and the game's own win
             List<String> envTxt = guard(userEnv(new File(files, "env.txt")), "env.txt", false);
@@ -1275,6 +1279,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return d;
     }
 
+    /** Decrypts one NUP selector into a private folder only when the Java package tree says its files are encrypted. */
+    private String decryptedRomfsForHost(String spec, String id) throws IOException {
+        Nup.Ref ref = Nup.parse(spec);
+        if (ref == null || ref.selector == null) return spec;
+        File holder = new File(ref.path);
+        Nup n = Nup.open(holder);
+        if (!n.encryptedContainer()) return spec;
+        Nup.Pkg p = n.find(ref.selector);
+        if (p == null || p.romfsDir == Nup.NONE) throw new IOException(holder.getName() + " has no " + ref.selector + " RomFS");
+        File root = new File(getFilesDir(), "decrypted-romfs/" + id + "/" + Long.toHexString(System.nanoTime()));
+        n.materializeRomfs(p, root);
+        unknownNotes.add("[nxlaunch] encrypted NUP: decrypted " + ref.selector + " RomFS into private temporary storage for the native mount");
+        return root.getPath();
+    }
+
     /**
      * DM_AOC_DIR/<index> → each DLC's RomFS folder in the game folder, or DM_AOC_DIR/<index>.nup → the .nup (hle_fs.c aoc_dir; Pack.aocLinks), as symbolic links in
      * app storage. A .nup used where it is (nupFd ≥ 0): the link's target is fd:<n>/<name>, which the host reads with readlink (nothing is at that path).
@@ -1285,7 +1304,32 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         List<String> skipped = new ArrayList<>();
         Map<String, String> links = DlcUi.activeLinks(this, id, pack.aocLinks(game, skipped));
         for (String p : skipped) aocProblems.add("[RED] [nxlaunch] DLC: " + p);
-        for (String p : Pack.makeAocLinks(dir, links, t -> nupFd >= 0 ? PickedPath.forHost(t, game, nupFd) : t, (target, path) -> {
+        Map<String, String> decrypted = new HashMap<>();
+        for (Map.Entry<String, String> e : new ArrayList<>(links.entrySet())) {
+            String target = e.getValue();
+            if (!Nup.isNup(new File(target))) continue;
+            try {
+                Nup n = Nup.open(new File(target));
+                if (!n.encryptedContainer()) continue;
+                int dot = e.getKey().indexOf('.');
+                int index = Integer.parseInt(dot < 0 ? e.getKey() : e.getKey().substring(0, dot));
+                Nup.Pkg found = null;
+                for (Nup.Pkg p : n.of(Nup.ADDON)) if ((p.titleId & 0xFFF) == index && p.romfsDir != Nup.NONE) { found = p; break; }
+                if (found == null) throw new IOException(target + " has no DLC " + index);
+                File root = new File(getFilesDir(), "decrypted-romfs/" + id + "/dlc-" + index + "-" + Long.toHexString(System.nanoTime()));
+                n.materializeRomfs(found, root);
+                decrypted.put(target, root.getPath());
+                unknownNotes.add("[nxlaunch] encrypted NUP: decrypted DLC " + index + " into private temporary storage for the native mount");
+            } catch (IOException | RuntimeException ex) {
+                aocProblems.add("[RED] [nxlaunch] DLC: " + e.getKey() + " could not be decrypted (" + ex.getMessage() + ")");
+                links.remove(e.getKey());
+            }
+        }
+        for (String p : Pack.makeAocLinks(dir, links, t -> {
+            String d = decrypted.get(t);
+            if (d != null) return d;
+            return nupFd >= 0 ? PickedPath.forHost(t, game, nupFd) : t;
+        }, (target, path) -> {
             try { Os.symlink(target, path); } catch (ErrnoException e) { throw new IOException(android.system.OsConstants.errnoName(e.errno) + " (" + e.getMessage() + ")"); }
         })) aocProblems.add("[RED] [nxlaunch] DLC: " + p);
         aocLine = "[nxlaunch] DLC: " + links.size() + " link" + (links.size() == 1 ? "" : "s") + " in DM_AOC_DIR " + dir + (links.isEmpty() ? "" : " " + links.keySet());

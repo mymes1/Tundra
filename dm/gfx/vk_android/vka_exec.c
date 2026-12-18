@@ -1359,6 +1359,10 @@ static void clear_color(const p_clear_color *c) {
     if (c->index == 0 && vka_pass_throttle_skip(t->serial)) return;
     vka_img *im = vka_tex_get(t, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(hv && v->set_format ? v->format : t->d.format, &f)) return;
+    if (im->f.bc_dec) {
+        VRED_ONCE("color clear of a CPU-decoded BC texture (format %#x): encoded guest storage is authoritative, skipped", t->d.format);
+        return;
+    }
     if (f.kind >= 3) { VRED_ONCE("color clear of a depth texture (format %#x)", t->d.format); return; }
     unsigned chm = fmt_chmask(hv && v->set_format ? v->format : t->d.format);
     if ((c->mask & chm) != chm) { VRED_ONCE("color clear with channel mask %#x is not on Vulkan yet (needs a pipeline): skipped", c->mask); return; }
@@ -1458,6 +1462,10 @@ static void clear_tex(const p_clear_tex *c) {
     if (vka_pass_throttle_skip(c->tex->serial)) return;
     vka_img *im = vka_tex_get(c->tex, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format, &f)) return;
+    if (im->f.bc_dec) {
+        VRED_ONCE("ClearTexture of a CPU-decoded BC texture (format %#x): encoded guest storage is authoritative, skipped", c->tex->d.format);
+        return;
+    }
     vka_clear_flush_img(g_cb, im->img);   // DM_VK_CLEAR_BAR_COALESCE: a deferred outside clear of this image orders before this clear
     if (f.kind >= 3) { VRED_ONCE("ClearTexture of a depth / stencil texture (format %#x)", c->tex->d.format); return; }
     unsigned chm = fmt_chmask(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format);
@@ -1492,6 +1500,10 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (!c->tex) return;
     vka_img *im = vka_tex_get(c->tex, g_cb);
     if (!im) return;
+    if (im->f.bc_dec) {
+        VRED_ONCE("buffer copy of a CPU-decoded BC texture (format %#x): encoded block semantics are unsupported, skipped", c->tex->d.format);
+        return;
+    }
     vka_clear_flush_img(g_cb, im->img);   // DM_VK_CLEAR_BAR_COALESCE: a deferred clear of this image orders before the copy reads/writes it
     if (to_tex) vka_tex_own(im, g_cb);
     else if (vka_tex_bc_dirty_any() && im->f.bw == 4 && im->f.bh == 4) vka_tex_img_bc_flush(im, g_cb);
@@ -1693,6 +1705,10 @@ static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);
     if (!s || !d) return;
+    if (s->f.bc_dec || d->f.bc_dec) {
+        VRED_ONCE("texture copy involving a CPU-decoded BC texture (formats %#x → %#x): encoded block semantics are unsupported, skipped", c->src->d.format, c->dst->d.format);
+        return;
+    }
     vka_clear_flush_img(g_cb, s->img);   // DM_VK_CLEAR_BAR_COALESCE: deferred clears of either side order before the copy
     vka_clear_flush_img(g_cb, d->img);
     d->gw_hash_ok = 0;   // DM_VK_GW_UNCHANGED_SKIP: this copy rewrites the destination outside upload_tracked/upload_fill
@@ -1761,6 +1777,10 @@ static void dlss_eval(const p_dlss *o) {
     if (!ct || !ot) { VRED_ONCE("DLSS evaluation without an input colour or an output texture: skipped"); return; }
     vka_img *s = vka_tex_get(ct, g_cb), *d = vka_tex_get(ot, g_cb);
     if (!s || !d) return;
+    if (s->f.bc_dec || d->f.bc_dec) {
+        VRED_ONCE("DLSS stand-in involving a CPU-decoded BC texture (formats %#x → %#x): encoded block semantics are unsupported, skipped", ct->d.format, ot->d.format);
+        return;
+    }
     if ((s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0 || (d->aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0 || d->f.bw > 1 || d->samples > 1) {
         VRED_ONCE("DLSS stand-in: formats %#x → %#x: no colour input or an output a blit cannot write (compressed, depth or multisampled): the output stays unwritten", ct->d.format, ot->d.format); return; }
     vka_tex_own(d, g_cb);

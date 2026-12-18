@@ -57,8 +57,9 @@ final class DlcUi {
                 for (Nup.Pkg p : Nup.open(f).of(Nup.ADDON)) {
                     long idx = p.titleId - app - 0x1000;
                     if (idx <= 0 || idx > 2000 || p.romfsDir == Nup.NONE) continue;
-                    String key = idx + (f.getName().endsWith(Nup.EXT_NSP) ? Nup.EXT_NSP : Nup.EXT);
-                    if (!out.containsKey(idx + Nup.EXT) && !out.containsKey(idx + Nup.EXT_NSP)) out.put(key, f.getAbsolutePath());
+                    String ext = Nup.extOf(f.getName());
+                    String key = idx + (ext == null ? Nup.EXT : ext);
+                    if (!out.containsKey(idx + Nup.EXT) && !out.containsKey(idx + Nup.EXT_NSP) && !out.containsKey(idx + Nup.EXT_XCI)) out.put(key, f.getAbsolutePath());
                 }
             } catch (IOException | RuntimeException ignored) {
                 // unreadable file in dlc dir
@@ -72,7 +73,7 @@ final class DlcUi {
         Map<String, String> all = new LinkedHashMap<>(baseLinks);
         for (Map.Entry<String, String> e : importedLinks(root(c, titleId), titleId).entrySet()) {
             int idx = indexOfLink(e.getKey());
-            if (idx > 0 && !all.containsKey(String.valueOf(idx)) && !all.containsKey(idx + Nup.EXT) && !all.containsKey(idx + Nup.EXT_NSP)) {
+            if (idx > 0 && !all.containsKey(String.valueOf(idx)) && !all.containsKey(idx + Nup.EXT) && !all.containsKey(idx + Nup.EXT_NSP) && !all.containsKey(idx + Nup.EXT_XCI)) {
                 all.put(e.getKey(), e.getValue());
             }
         }
@@ -180,11 +181,11 @@ final class DlcUi {
         if (g == null || uri == null) return true;
         String name = displayName(a.getContentResolver(), uri);
         String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        if (!lower.endsWith(Nup.EXT_NSP) && !lower.endsWith(Nup.EXT)) {
+        if (!lower.endsWith(Nup.EXT_NSP) && !lower.endsWith(Nup.EXT) && !lower.endsWith(Nup.EXT_XCI)) {
             Toast.makeText(a, Tx.s(R.string.game_dlc_not_for_game), Toast.LENGTH_LONG).show();
             return true;
         }
-        String ext = lower.endsWith(Nup.EXT_NSP) ? Nup.EXT_NSP : Nup.EXT;
+        String ext = lower.endsWith(Nup.EXT_NSP) ? Nup.EXT_NSP : lower.endsWith(Nup.EXT_XCI) ? Nup.EXT_XCI : Nup.EXT;
         String safe = Mods.safeName(name);
         if (!safe.toLowerCase(Locale.ROOT).endsWith(ext)) safe = safe + ext;
         File dir = root(a, g.titleId);

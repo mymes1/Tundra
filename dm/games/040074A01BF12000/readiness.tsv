@@ -17,9 +17,10 @@ required	feature.shaderDrawParameters	1	Shader draw parameters: every vertex sha
 degraded	feature.bufferDeviceAddress	1	Buffer device addresses: two of the game's shaders read memory through them
 degraded	feature.shaderInt64	1	64-bit integers in shaders: two of the game's shaders use them
 
-# Textures are sampled in their own compressed formats, BC and ASTC 8x8 (vka_tex.c: no CPU decoding; a format the GPU lacks leaves that texture out)
-required	feature.textureCompressionBC	1	BC compressed textures: the game's textures are sampled as they are, never decoded on the CPU
-required	feature.textureCompressionASTC_LDR	1	ASTC compressed textures: the game's textures are sampled as they are, never decoded on the CPU
+# Textures are sampled in their own compressed formats, BC and ASTC 8x8; BC can use the Android CPU fallback when native support is absent, while ASTC remains native-only
+# Native BC is optional for this profile when DM_VK_BC_FALLBACK=1 (the default); the fallback expands the sampled image and does not cover storage or sparse BC.
+degraded	feature.textureCompressionBC	1	BC textures: native BC when available; no-BC devices use the sampled CPU fallback with expanded image memory
+required	feature.textureCompressionASTC_LDR	1	ASTC compressed textures: the game's textures are sampled in their native format, with no CPU fallback
 
 # The largest compute shader's shared memory (shader_facts.tsv): 11,904 bytes, below Vulkan's minimum of 16 KiB
 required	limit.maxComputeSharedMemorySize	11904	Compute shared memory: the game's largest compute shader takes 11,904 bytes
