@@ -26,7 +26,8 @@ final class Nsp {
         long dirs, files, poolOff, poolSize;
     }
 
-    private static final class Ent { String name; long off, size; }
+    /** One file in a PFS0 or HFS0: its offset is absolute in the source, so the same NCA walker can read an NSP or an XCI partition. */
+    static final class Ent { String name; long off, size; }
     private static final class Sec { long off, size; boolean romfs; }
 
     private static final class Kid {
@@ -225,7 +226,7 @@ final class Nsp {
     /** The TOC for the NSP in r (name for messages); a Refused for anything it does not read, whatever way the file is wrong */
     static Built build(Nup.Source r, String name) throws IOException {
         try {
-            return build0(r, name);
+            return build0(r, name, pfs(r, 0, r.size, name));
         } catch (Refused e) {
             throw e;
         } catch (java.io.EOFException | RuntimeException e) {
@@ -235,8 +236,23 @@ final class Nsp {
         }
     }
 
-    private static Built build0(Nup.Source r, String name) throws IOException {
-        List<Ent> ents = pfs(r, 0, r.size, name);
+    /**
+     * Builds the same synthetic NUP TOC from a caller-provided list of absolute NCA entries. XCI supplies the entries from its secure HFS0 partition; keeping the
+     * NCA/CNMT/RomFS walk here makes plaintext NSP and plaintext XCI semantics identical.
+     */
+    static Built buildEntries(Nup.Source r, String name, List<Ent> entries) throws IOException {
+        try {
+            return build0(r, name, entries);
+        } catch (Refused e) {
+            throw e;
+        } catch (java.io.EOFException | RuntimeException e) {
+            throw new Refused(CUT_OFF, name + ": " + e, e);
+        } catch (IOException e) {
+            throw new Refused(CUT_OFF, e.getMessage(), e);
+        }
+    }
+
+    private static Built build0(Nup.Source r, String name, List<Ent> ents) throws IOException {
         B b = new B();
         Built out = new Built();
         List<long[]> rec = new ArrayList<>();   // title ID, version, root dir, romfs dir (-1), kind, flags, exefs dir (-1)

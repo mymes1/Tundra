@@ -125,6 +125,42 @@ def cnmt(tid, version, typ, records, extended=b'', digest=None):
     return body + (digest if digest is not None else hashlib.sha256(body).digest())
 
 
+def hfs0(entries):
+    """A minimal XCI HFS0 partition: entries are (name, bytes), with absolute offsets supplied by the caller's partition."""
+    names = b''.join(n.encode() + b'\0' for n, _ in entries)
+    table = bytearray(struct.pack('<4sIII', b'HFS0', len(entries), len(names), 0))
+    body, no = b'', 0
+    for name, data in entries:
+        off = len(body)
+        table += struct.pack('<QQIIQ32s', off, len(data), no, 0, 0, bytes(32))
+        no += len(name.encode()) + 1
+        body += data
+        body += bytes(align(len(body), 0x10) - len(body))
+    return bytes(table) + names + body
+
+
+def xci_from_nsp(raw):
+    """A plaintext XCI carrying the NSP's NCAs in secure. It exercises the real HFS0 offsets without needing keys or a retail image."""
+    count, strings = struct.unpack_from('<II', raw, 4)
+    data = 0x10 + 0x18 * count + strings
+    names = raw[0x10 + 0x18 * count:data]
+    entries = []
+    for i in range(count):
+        off, size, no, _ = struct.unpack_from('<QQII', raw, 0x10 + 0x18 * i)
+        end = names.find(b'\0', no)
+        name = names[no:end].decode()
+        if name.endswith('.nca'):
+            entries.append((name, raw[data + off:data + off + size]))
+    secure = hfs0(entries)
+    root = hfs0([('secure', secure), ('logo', b'')])
+    root_off = 0xF000
+    header = bytearray(0x200)
+    header[0x100:0x104] = b'HEAD'
+    root_header_size = 0x10 + 0x40 * 2 + len(b'secure\0logo\0')
+    struct.pack_into('<QQ', header, 0x130, root_off, root_header_size)
+    return bytes(header) + bytes(root_off - len(header)) + root
+
+
 def build(kind, tid, version, game=None, extra=None, patch=False, wrong_id=False, cnmt_digest=None):
     """An NSP: kind 'game' (Program + Control NCAs) or 'dlc' (a Data NCA); returns its bytes"""
     ents, recs = [], []
@@ -201,6 +237,13 @@ class Read(Base):
         with nsp.open_nsp(self.write('opaque.nsp', build('game', TID, 0, GAME0, cnmt_digest=bytes(range(32)))), verify=True) as n:
             (p,) = n.packages
             self.assertEqual((p.kind, p.id, p.version), (nsp.APPLICATION, TID, 0))
+
+    def test_plaintext_xci(self):
+        p = self.write('game.xci', xci_from_nsp(build('game', TID, 0, GAME0)))
+        with nsp.open_nsp(p, verify=True) as n:
+            (pkg,) = n.packages
+            self.assertEqual((pkg.kind, pkg.id, pkg.version), (nsp.APPLICATION, TID, 0))
+            self.assertEqual(n.read(*pkg.files['romfs/a.bin']), GAME0['a.bin'])
 
 
 class Refused(Base):
@@ -288,6 +331,13 @@ class InPlace(Base):
         self.assertEqual(sorted(x for x, _ in n.children(n.node('update/131072/exefs'))), ['main', 'main.npdm'])
         self.assertEqual(nup.default_romfs(self.g), f'{self.g}:update/131072/romfs')
 
+    def test_xci_as_nup(self):
+        x = self.write('game.xci', xci_from_nsp(build('game', TID, 0, GAME0)))
+        n = nup.open_nup(x)
+        self.assertEqual([(p.selector, p.title_id) for p in n.packages], [('base', TID)])
+        self.assertEqual(n.read(n.node('base/romfs/sub/deep/c.bin')), GAME0['sub/deep/c.bin'])
+        self.assertEqual(nup.default_romfs(x), f'{x}:base/romfs')
+
     def test_version_zero_is_base(self):
         g0 = self.write('g0.nsp', build('game', TID, 0, GAME0))
         self.assertEqual([(p.selector, p.flags) for p in nup.open_nup(g0).packages], [('base', 0)])
@@ -363,6 +413,12 @@ class Host(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = subprocess.run([str(tests / 'build/t_nup_dump'), f'{d}:aoc/{DLC & 0xFFF}', str(out / f'dlc/{DLC:016X}/0/romfs')], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        x = self.write('game.xci', xci_from_nsp(build('game', TID, 0, GAME0)))
+        xout = self.dir / 'xci-dump'
+        nsp_extract.extract(x, xout, verify=False, say=lambda *a: None)
+        r = subprocess.run([str(tests / 'build/t_nup_dump'), f'{x}:base/romfs', str(xout / 'base/romfs')], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('every file matches', r.stdout)
 
 
 @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'no JDK')
@@ -380,7 +436,7 @@ public final class BuildConfig {
     def test_packages(self):
         src = REPO / 'android/app/src/main/java/dev/nxnative/android'
         (self.dir / 'BuildConfig.java').write_text(self.STUB)
-        subprocess.run(['javac', '-d', str(self.dir / 'classes')] + [str(src / f'{c}.java') for c in ('Nup', 'Nsp', 'Zstd', 'Pack', 'DumpLayout', 'BuildCheck', 'RomfsCheck', 'Profile', 'ShaderLibs', 'PickedPath', 'CopyPlan', 'PackFind', 'Words')]
+        subprocess.run(['javac', '-d', str(self.dir / 'classes')] + [str(src / f'{c}.java') for c in ('Nup', 'Nsp', 'Xci', 'Zstd', 'Pack', 'DumpLayout', 'BuildCheck', 'RomfsCheck', 'Profile', 'ShaderLibs', 'PickedPath', 'CopyPlan', 'PackFind', 'Words')]
                        + [str(REPO / 'android/app/src/jvmtest/java/dev/nxnative/android/NspJvmTest.java'), str(self.dir / 'BuildConfig.java')], check=True, capture_output=True, text=True)
         out = self.dir / 'dump'
         big = dict(GAME1, **{'big.bin': bytes(range(251)) * 9000, 'sub/more/e.bin': b'e' * 33})
@@ -393,6 +449,10 @@ public final class BuildConfig {
             r = subprocess.run(['java', '-cp', str(self.dir / 'classes'), 'dev.nxnative.android.NspJvmTest', str(nspf), sel, str(folder), pid], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue(r.stdout.startswith('ok '), r.stdout)
+        xci = self.write('game.xci', xci_from_nsp(build('game', TID, 0, GAME0)))
+        r = subprocess.run(['java', '-cp', str(self.dir / 'classes'), 'dev.nxnative.android.NspJvmTest', str(xci), 'base', str(self.dir / 'dump0/base'), f'{TID:016X}'], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith('ok '), r.stdout)
         beside = self.dir / 'beside'
         beside.mkdir()
         (beside / 'newer.nsp').write_bytes(build('game', TID, 196608, GAME1))

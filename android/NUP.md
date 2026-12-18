@@ -100,7 +100,7 @@ works (`/proc/self/fd/<n>` reopened by path is not reliable on every provider). 
 
 ## App (android/app)
 
-- The extension is lower case: tools and host split at `.nup:`; the app refuses `.NUP` with "rename it to .nup".
+- Container extensions are lower case: tools and host split at `.nup:`, `.nsp:` or `.xci:`; the app refuses an upper-case extension and asks for the lower-case spelling.
 - Add game asks "a folder" or "a .nup file" (system file picker, turned into its /storage path with All files access; a
   document with no such path, from Recent or Downloads, and every pick without All files access, is used where it is:
   [A .nup used where it is](#a-nup-used-where-it-is)). A picked folder holding `.nup` files (or dump subfolders) adds
@@ -120,7 +120,16 @@ works (`/proc/self/fd/<n>` reopened by path is not reliable on every provider). 
 - Tests: `NupJvmTest` (javac + java, no Gradle runner yet; see its header): 293 checks on a synthetic `.nup`, 30 on the
   real DKB one.
 
-## A plaintext NSP, read where it is
+## A plaintext XCI or NSP, read where it is
+
+A game-card image (`.xci`) is an XCI header followed by an HFS0 root and nested `update`, `normal`, `secure` and `logo` partitions. The Android launcher and the
+native host walk the secure partition (normal is a development/test fallback), select its NCA files and synthesize the same NUP package tree used for a plain
+NSP: `game.xci:base/romfs` or `game.xci:update/<version>/romfs`. No XCI is unpacked or copied; RomFS files remain raw extents of the XCI. A plaintext/test XCI
+whose NCA headers are `NCA3` and whose sections declare no encryption therefore works in the picker, game identification, Prepare/pack lookup and host mount
+path. This is the path intended for a plaintext Sonic Frontiers XCI.
+
+Retail XCI files normally contain encrypted NCAs. This project deliberately ships no console keys and has no retail NCA decryption path, so selecting one gives a
+specific "encrypted retail NCAs" error rather than accepting the extension and failing later. Use a dump folder or `.nup` made from your own decrypted content.
 
 NSP Box (github.com/smarkyie/NSP-Box) writes a game or a DLC as an NSP of unsigned, unencrypted NCAs (a PFS0; no keys). The app reads one where it is, as it reads a
 `.nup`, with no copy and no unpacking: its files are byte ranges of the NSP (the NCAs' sections are stored plain), so each reader makes the TOC of a NUP file from

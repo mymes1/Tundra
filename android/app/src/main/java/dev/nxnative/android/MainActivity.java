@@ -1854,7 +1854,10 @@ public final class MainActivity extends Activity {
         if (single) {
             Pick k = picks.get(0);
             if (k.error != null) {
-                if (k.plain != null) Ui.explain(this, Tx.s(R.string.home_cannot_use_this_nsp), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                if (k.plain != null) {
+                    int title = Nup.EXT_XCI.equals(Nup.extOf(k.game.getName())) ? R.string.home_cannot_use_this_xci : R.string.home_cannot_use_this_nsp;
+                    Ui.explain(this, Tx.s(title), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                }
                 else error(k.error);
                 return;
             }

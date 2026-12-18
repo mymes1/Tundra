@@ -25,10 +25,10 @@ import java.util.regex.Pattern;
  * is streamed through the hash, not kept) and keeps the package records; a package's tree (exefs/main, main.npdm, whether romfs/ has files) is then read from the
  * TOC by position. Files are read whole or by their first bytes, raw or zstd (Zstd); a whole read is checked against the file's SHA-256.
  * <p>
- * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]}, split at the last ".nup:", with the selector {@code base}, {@code update/<version>}
+ * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]} (also {@code .nsp} and {@code .xci}), split at the last container separator, with the selector {@code base}, {@code update/<version>}
  * or {@code addon/<16 hex digits>}. {@link #parse} reads one, {@link #spec} writes one. No Android classes: the JVM test runs it on the Mac.
  * <p>
- * Reading goes through a {@link Source}: a plain file, or, for a .nup the user picked with the system file picker (no path the app may open without All files
+ * Reading goes through a {@link Source}: a plain file, or, for a container the user picked with the system file picker (no path the app may open without All files
  * access: PickedNup), a descriptor from the {@link #opener} the app installs. Such a file has a stand-in path in app storage that names it wherever a path
  * names a game; nothing exists at that path.
  */
@@ -38,11 +38,13 @@ final class Nup {
     static final String EXT = ".nup";
     /** A plaintext NSP (NSP Box) is read as a NUP file too: {@link Nsp} makes its TOC, its files are extents of it */
     static final String EXT_NSP = ".nsp";
+    /** A plaintext XCI game-card image is read as a NUP file too: {@link Xci} walks its HFS0 partitions and {@link Nsp} makes its TOC */
+    static final String EXT_XCI = ".xci";
 
-    /** The container extension a file name ends with (".nup" or ".nsp", lower case, with something before it), else null */
+    /** The container extension a file name ends with (".nup", ".nsp" or ".xci", lower case, with something before it), else null */
     static String extOf(String name) {
         if (name == null) return null;
-        for (String e : new String[] {EXT, EXT_NSP}) if (name.endsWith(e) && name.length() > e.length()) return e;
+        for (String e : new String[] {EXT, EXT_NSP, EXT_XCI}) if (name.endsWith(e) && name.length() > e.length()) return e;
         return null;
     }
 
@@ -123,7 +125,7 @@ final class Nup {
         }
     }
 
-    /** Opens the .nup files that are not plain files (PickedNup: a document picked with the system file picker) */
+    /** Opens container files that are not plain files (PickedNup: a document picked with the system file picker) */
     interface Opener {
         /** Whether f is one of its stand-in paths (then {@link #open} answers for it; nothing exists at f itself) */
         boolean owns(File f);
@@ -135,13 +137,13 @@ final class Nup {
     /** Set once per process by the app (NxApp); null on the JVM unless a test sets one */
     static volatile Opener opener;
 
-    /** Whether f is a picked .nup (read through the opener, not by its path) */
+    /** Whether f is a picked container (read through the opener, not by its path) */
     static boolean picked(File f) {
         Opener o = opener;
         return f != null && o != null && o.owns(f);
     }
 
-    /** f's source: the opener's for a picked .nup, else the file's */
+    /** f's source: the opener's for a picked container, else the file's */
     static Source source(File f) throws IOException {
         Opener o = opener;
         if (o != null && o.owns(f)) return o.open(f);
@@ -181,10 +183,10 @@ final class Nup {
         offKids = offFile + 0x50 * fileCount;
     }
 
-    /** Whether a path is a .nup file by its name (ends with ".nup", lower case, as the host's and the tools' split at ".nup:" needs) */
+    /** Whether a path is a supported container by its name (ends with a lower-case .nup, .nsp or .xci) */
     static boolean isNup(File f) { return f != null && extOf(f.getName()) != null && !f.isDirectory(); }
 
-    /** A .nup named with another case of the extension: the tools and the host would not take it */
+    /** A supported container named with another case of its extension: the tools and the host would not take it */
     static boolean wrongCase(File f) { return f != null && extOf(f.getName()) == null && extOf(f.getName().toLowerCase(Locale.ROOT)) != null && f.isFile(); }
 
     // ---- Naming ----
@@ -200,15 +202,17 @@ final class Nup {
         @Override public String toString() { return selector == null ? path : path + ":" + selector + (sub.isEmpty() ? "" : "/" + sub); }
     }
 
-    /** null when the name has no ".nup:" and does not end with ".nup"; IllegalArgumentException for a bad selector */
+    /** null when the name has no package separator and does not end with a supported container extension; IllegalArgumentException for a bad selector */
     static Ref parse(String spec) {
         if (spec == null) return null;
-        int k = Math.max(spec.lastIndexOf(EXT + ":"), spec.lastIndexOf(EXT_NSP + ":"));   // both are 4 characters
+        int k = -1;
+        for (String e : new String[] {EXT, EXT_NSP, EXT_XCI}) k = Math.max(k, spec.lastIndexOf(e + ":"));
         if (k < 0) return extOf(spec) != null ? new Ref(spec, null, "") : null;
+        // All three supported extensions are four characters, which keeps a path's byte-for-byte spelling intact.
         String path = spec.substring(0, k + EXT.length()), rest = spec.substring(k + EXT.length() + 1);
         if (rest.isEmpty()) return new Ref(path, null, "");
         Matcher m = SEL.matcher(rest);
-        if (!m.matches()) throw new IllegalArgumentException("not a package of a .nup: \"" + rest + "\" (base, update/<version> or addon/<16 hex digits>)");
+        if (!m.matches()) throw new IllegalArgumentException("not a package of a container: \"" + rest + "\" (base, update/<version> or addon/<16 hex digits>)");
         String sel = m.group(1);
         if (sel.startsWith("addon/")) sel = sel.toLowerCase(Locale.ROOT);
         if (sel.startsWith("update/")) sel = "update/" + Long.parseLong(sel.substring(7));   // no leading zeros
@@ -250,7 +254,7 @@ final class Nup {
 
     /** Only the superblock and the package records, TOC not hashed: quick, for the UI's "is it a dump" (never for what is read from it) */
     static Nup peek(File f) throws IOException {
-        if (f.getName().endsWith(EXT_NSP)) return open(f);   // an NSP's TOC is made from it: kept, as open keeps it
+        if (f.getName().endsWith(EXT_NSP) || f.getName().endsWith(EXT_XCI)) return open(f);   // NSP/XCI TOCs are synthesized from the container and kept
         try (Source src = source(f)) {
             return read(f, src, false);
         }
@@ -260,9 +264,21 @@ final class Nup {
         {
             long len = r.size;
             boolean nsp = f.getName().endsWith(EXT_NSP);
-            if (len < 0x80) throw nsp ? new Nsp.Refused(Nsp.NOT_NSP, f.getName() + " is too short for an NSP") : new IOException(f.getName() + " is too short for a .nup");
+            boolean xci = f.getName().endsWith(EXT_XCI);
+            if (len < 0x80) {
+                if (nsp) throw new Nsp.Refused(Nsp.NOT_NSP, f.getName() + " is too short for an NSP");
+                if (xci) throw new Xci.Refused(Xci.NOT_XCI, f.getName() + " is too short for an XCI");
+                throw new IOException(f.getName() + " is too short for a .nup");
+            }
             byte[] sb = new byte[0x80];
             r.read(0, sb, 0, sb.length);
+            if (xci) {
+                // XCI's HEAD magic is at 0x100, outside this quick prefix. Xci.build reads and validates the complete game-card header.
+                Nsp.Built bt = Xci.build(r, f.getName());
+                Nup n = new Nup(f, r.key, len, 0, bt.toc.length, 0, bt.dirs, bt.files, bt.poolOff, bt.poolSize, bt.packages);
+                n.synth = bt.toc;
+                return n;
+            }
             if (sb[0] == 'P' && sb[1] == 'F' && sb[2] == 'S' && sb[3] == '0') {   // a plaintext NSP (Nsp): its TOC is made from it and kept in memory
                 Nsp.Built bt = Nsp.build(r, f.getName());
                 Nup n = new Nup(f, r.key, len, 0, bt.toc.length, 0, bt.dirs, bt.files, bt.poolOff, bt.poolSize, bt.packages);
@@ -354,13 +370,13 @@ final class Nup {
             if (f.getAbsoluteFile().equals(game.getAbsoluteFile())) continue;
             try {
                 Nup n = peek(f);   // the package records only: a .nup beside the game that is not of it is not hashed
-                boolean nupFile = f.getName().endsWith(EXT);
-                if (nupFile && n.base() != null) continue;   // a .nup with a base package is a game of its own, not a part of this one
+                boolean completeContainer = f.getName().endsWith(EXT) || f.getName().endsWith(EXT_XCI);
+                if (completeContainer && n.base() != null) continue;   // a .nup or base XCI is a game of its own, not a part of this one
                 boolean mine = false;
                 for (Pkg p : n.packages) {
                     long idx = p.titleId - app - 0x1000;
                     if (p.kind == ADDON && idx > 0 && idx <= 2000) mine = true;
-                    else if ((p.kind == BASE || p.kind == UPDATE) && p.titleId == app && (full || !nupFile)) mine = true;
+                    else if ((p.kind == BASE || p.kind == UPDATE) && p.titleId == app && (full || !completeContainer)) mine = true;
                 }
                 if (mine) out.add(open(f));
             } catch (IOException | RuntimeException e) {

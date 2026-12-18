@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# A plaintext NSP, as NSP Box (github.com/smarkyie/NSP-Box) writes it from a game snapshot or a DLC folder: a PFS0 holding unsigned, unencrypted NCAs. Read in place,
-# with no keys: an encrypted (retail) NCA, a patch (delta) and anything this reader does not know are refused with what they are.
-#   PFS0     magic, count, string table size, entries (offset, size, name offset), names, data (offsets from the end of the string table)
+# A plaintext NSP, as NSP Box (github.com/smarkyie/NSP-Box) writes it from a game snapshot or a DLC folder, or a plaintext XCI's secure HFS0 partition: a
+# PFS0/HFS0 holding unsigned, unencrypted NCAs. Read in place, with no keys: an encrypted (retail) NCA, a patch (delta) and anything this reader does not know are refused with what they are.
+#   PFS0/HFS0 magic, count, string table size, entries (PFS0: 0x18 bytes; HFS0: 0x40 bytes), names and data (offsets from the table end); XCI: HEAD at 0x100,
+#            root HFS0 offset/header size at 0x130/0x138, with secure (normal as a development fallback) holding the NCAs
 #   NCA3     header at 0 (0xC00, plain: "NCA3" at 0x200), content type at 0x205, program ID at 0x210, four section entries at 0x240 (start/end in 512-byte sectors),
 #            their hashes at 0x280 and their FS headers at 0x400 + 0x200 * i (version, fs type 0 RomFS / 1 PFS0, hash type 2 / 3, encryption 1 = none)
 #   PFS0 section: hash info at +8 (master hash, block size, regions: hash table, then the PFS0's offset and size); RomFS section: IVFC levels at +0x18 + 24 * i
@@ -11,7 +12,7 @@
 # An NCA's file name is the first 16 bytes of the SHA-256 of the whole NCA; verify=True checks it for each NCA (one read of everything) and the content
 # record's hash. NSP Box's NSP is a complete snapshot of one game version (its update already laid over the base), so it stands for updates/<version>/ of a folder dump
 # (base/ for version 0), a DLC for dlc/<ID>/<version>/ (scripts/nsp_extract.py writes those).
-# Usage: nsp.py <file.nsp>...   (prints each package; exit 1 on a bad one)
+# Usage: nsp.py <file.nsp>... (or plaintext <file.xci>)   (prints each package; exit 1 on a bad one)
 import hashlib, os, re, struct, sys
 from pathlib import Path
 
@@ -53,6 +54,18 @@ class Nsp:
             self.packages = self._packages(verify)
         except BaseException:
             self.close(); raise
+
+    @classmethod
+    def from_entries(cls, fd, size, name, entries, verify=False, own=False):
+        """Build the same package view from absolute NCA extents supplied by an XCI HFS0 partition."""
+        n = cls.__new__(cls)
+        n.own, n.fd, n.path, n.size, n.entries = own, fd, Path(name), size, entries
+        try:
+            n.packages = n._packages(verify)
+        except BaseException:
+            n.close()
+            raise
+        return n
 
     def close(self):
         if self.own and self.fd is not None: os.close(self.fd)
@@ -277,10 +290,96 @@ def nup_toc(packages):
     return bytes(toc), recs
 
 
-def open_nsp(path, verify=False): return Nsp(path, verify)
+def _pread(fd, n, off):
+    if hasattr(os, 'pread'):
+        return os.pread(fd, n, off)
+    os.lseek(fd, off, os.SEEK_SET)
+    out = []
+    while n:
+        b = os.read(fd, n)
+        if not b: break
+        out.append(b); n -= len(b)
+    return b''.join(out)
 
 
-def open_fd(fd, size, name, verify=False): return Nsp(fd, verify, size, name)
+def _hfs(fd, file_size, base, size, what):
+    """{name: (absolute offset, size)} of one HFS0 partition."""
+    need(0 <= base <= file_size and 0 <= size <= file_size - base, f'{what}: outside the XCI')
+    need(size >= 0x10 and _pread(fd, 0x4, base) == b'HFS0', f'{what}: not an HFS0 partition')
+    raw = _pread(fd, 8, base + 4)
+    need(len(raw) == 8, f'{what}: the HFS0 header is cut off')
+    count, strsize = struct.unpack('<II', raw)
+    header = 0x10 + 0x40 * count + strsize
+    need(count <= 1 << 20 and header <= size, f'{what}: the HFS0 header is cut off')
+    table = _pread(fd, 0x40 * count + strsize, base + 0x10)
+    need(len(table) == 0x40 * count + strsize, f'{what}: the HFS0 table is cut off')
+    strings = table[0x40 * count:]
+    out = {}
+    for i in range(count):
+        off, n, name_off, _, _, _ = struct.unpack_from('<QQIIQ32s', table, 0x40 * i)
+        need(name_off < strsize, f'{what}: entry {i} has a name outside the string table')
+        end = strings.find(b'\0', name_off)
+        need(end >= 0, f'{what}: entry {i} has an unterminated name')
+        name = strings[name_off:end].decode('utf-8')
+        need(name and '/' not in name and name not in out, f'{what}: bad or repeated file name {name!r}')
+        need(off + n <= size - header, f'{what}: entry {i} is outside the partition')
+        out[name] = (base + header + off, n)
+    return out, header
+
+
+def _xci_entries(fd, file_size, name):
+    """The secure HFS0's NCA extents from a plaintext XCI; normal is a development/test fallback."""
+    need(file_size >= 0x200, f'{name}: too short for an XCI')
+    h = _pread(fd, 0x200, 0)
+    need(len(h) == 0x200 and h[0x100:0x104] == b'HEAD', f'{name}: not an XCI game-card header')
+    root_off, root_header = struct.unpack_from('<QQ', h, 0x130)
+    need(root_off >= 0x200 and root_off <= file_size and root_header >= 0x10 and root_header <= file_size - root_off,
+         f'{name}: the XCI root HFS0 header is outside the file')
+    root, actual = _hfs(fd, file_size, root_off, file_size - root_off, f'{name}: root HFS0')
+    need(root_header == actual, f'{name}: XCI header root HFS0 size is {root_header}, but the table is {actual}')
+    chosen = root.get('secure')
+    normal = root.get('normal')
+
+    def ncas(part, label):
+        if part is None: return {}
+        all_entries, _ = _hfs(fd, file_size, part[0], part[1], f'{name}: {label} HFS0')
+        return {n: e for n, e in all_entries.items() if n.endswith('.nca')}
+
+    entries = ncas(chosen, 'secure')
+    if not any(n.endswith('.cnmt.nca') for n in entries) and normal is not None:
+        entries = ncas(normal, 'normal')
+    need(entries and any(n.endswith('.cnmt.nca') for n in entries), f'{name}: secure/normal has no complete plaintext game metadata')
+    return entries
+
+
+def open_xci(path, verify=False, size=None, name=None):
+    """Open a plaintext XCI as the same package view as an NSP; retail NCAs are refused because no keys are used."""
+    own = isinstance(path, (str, bytes, os.PathLike))
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0)) if own else path
+    label = os.fsdecode(path) if own else (name or 'the XCI')
+    try:
+        size = os.fstat(fd).st_size if size is None else size
+        entries = _xci_entries(fd, size, label)
+        n = Nsp.from_entries(fd, size, label, entries, verify=verify, own=False)
+        n.own = own
+        return n
+    except BaseException:
+        if own: os.close(fd)
+        raise
+
+
+def open_nsp(path, verify=False):
+    if isinstance(path, (str, bytes, os.PathLike)):
+        p = os.fsdecode(path)
+        if p.endswith('.xci'):
+            return open_xci(path, verify)
+    return Nsp(path, verify)
+
+
+def open_fd(fd, size, name, verify=False):
+    if os.fsdecode(name).endswith('.xci'):
+        return open_xci(fd, verify=verify, size=size, name=name)
+    return Nsp(fd, verify, size, name)
 
 
 def main():

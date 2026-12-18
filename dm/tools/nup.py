@@ -14,11 +14,11 @@ so a raw-only file needs no zstd module. A small zstd file is decompressed into 
 frame again) and goes to an unlinked temporary file only when a caller asks for its descriptor (mmap: romfs.py).
 romfs.py's Path / open / os / mmap take these paths as they take paths inside a RomFS image, so tools that read a RomFS folder through romfs.py read a package.
 
-A .nup may also be read through a descriptor in place of its path (android/NUP.md "A .nup used where it is"): DM_NUP_FD=<fd>:<path> names a path that is read
+A .nup, plaintext .nsp or plaintext .xci may also be read through a descriptor in place of its path (android/NUP.md "A container used where it is"): DM_NUP_FD=<fd>:<path> names a path that is read
 through descriptor fd (duplicated for each reader, read with pread only), whether or not anything is at that path. The phone's packer sets it for a .nup the user
 picked with the system file picker, which the app may not open by any path; the tools name the file by its stand-in path as usual.
 
-Usage: nup.py <file>.nup [packages | ls [<name>] | cat <name> | verify [<name>]]   (exit 1 on a bad file; <name> is a selector with a path)
+Usage: nup.py <file>.nup|<file>.nsp|<file>.xci [packages | ls [<name>] | cat <name> | verify [<name>]]   (exit 1 on a bad file; <name> is a selector with a path)
 """
 import errno, functools, hashlib, io, os, re, stat as _stat, struct, sys, tempfile
 
@@ -114,8 +114,8 @@ class Nup:
         try:
             st = os.fstat(fd); self.stat = st
             if not _stat.S_ISREG(st.st_mode): raise Error(f'{path}: not a file')
-            head = pread(fd, SB.size, 0)
-            self.synthetic = head[:4] == b'PFS0'   # a plaintext NSP (dm/tools/nsp.py): its files are the extents of a TOC made from it, read where they are
+            head = pread(fd, max(SB.size, 0x200), 0)
+            self.synthetic = head[:4] == b'PFS0' or (len(head) >= 0x200 and head[0x100:0x104] == b'HEAD')   # plaintext NSP/XCI (dm/tools/nsp.py): source extents of a synthetic TOC
             if self.synthetic:
                 import nsp
                 try:
@@ -124,7 +124,7 @@ class Nup:
                 toc_off, toc_size, blob, fsize, npk, self.uuid, toc_sha = SB.size, len(toc), 0, st.st_size, len(recs), bytes(16), None
             else:
                 if len(head) < SB.size: raise Error(f'{path}: not a NUP file (shorter than its superblock)')
-                magic, hsize, hver, toc_off, toc_size, toc_sha, blob, fsize, npk, flags, self.uuid, _ = SB.unpack(head)
+                magic, hsize, hver, toc_off, toc_size, toc_sha, blob, fsize, npk, flags, self.uuid, _ = SB.unpack(head[:SB.size])
                 if magic[:3] != MAGIC[:3]: raise Error(f'{path}: not a NUP file')
                 if magic != MAGIC: raise Error(f'{path}: NUP format {magic[3]}, this reader knows format 1')
                 if hsize < SB.size: raise Error(f'{path}: header size {hsize:#x} is below 0x80')
@@ -473,11 +473,11 @@ def open_nup(path):
 
 
 def split(path):
-    """(the .nup (or .nsp) file's path, the rest) of `<file>.nup:<rest>`, split at the last '.nup:' or '.nsp:', or None for any other path. The rest is always written with '/':
+    """(the container file's path, the rest) of `<file>.nup:<rest>`/`.nsp:`/`.xci:`, split at the last separator, or None for any other path. The rest is always written with '/':
     on Windows a path joined to a package (pathlib, os.path.join) has '\\' after the colon (`C:\\games\\game.nup:update\\458752\\romfs`), read the same as '/'
     (a drive letter's colon is not '.nup:')"""
     p = os.fsdecode(path)
-    i = max(p.rfind('.nup:'), p.rfind('.nsp:'))   # a plaintext NSP is read as a NUP file (nsp.py): `<file>.nsp:update/<version>/romfs`
+    i = max(p.rfind('.nup:'), p.rfind('.nsp:'), p.rfind('.xci:'))   # plaintext NSP/XCI is read as a NUP file (nsp.py): `<file>.xci:update/<version>/romfs`
     if i < 0: return None
     rest = p[i + 5:]
     if os.sep != '/': rest = rest.replace(os.sep, '/')
@@ -485,10 +485,12 @@ def split(path):
 
 
 def is_nup(path):
-    """Whether path is a NUP file itself (no selector), or a plaintext NSP, which is read as one: its magic, whatever its name"""
+    """Whether path is a NUP file itself (no selector), or a plaintext NSP/XCI, which is read as one: its magic, whatever its name"""
     try:
         fd = open_fd(path)
-        try: return _stat.S_ISREG(os.fstat(fd).st_mode) and pread(fd, 4, 0) in (MAGIC, b'PFS0')
+        try:
+            h = pread(fd, 0x200, 0)
+            return _stat.S_ISREG(os.fstat(fd).st_mode) and (h[:4] in (MAGIC, b'PFS0') or len(h) >= 0x200 and h[0x100:0x104] == b'HEAD')
         finally: os.close(fd)
     except (OSError, TypeError, ValueError): return False
 
@@ -511,7 +513,7 @@ def default_romfs(path):
     p = os.fsdecode(path)
     s = split(p)
     if s is None:
-        if p.endswith(('.nup', '.nsp')) and is_nup(p): return f'{p}:{open_nup(p).default().selector}/romfs'
+        if p.endswith(('.nup', '.nsp', '.xci')) and is_nup(p): return f'{p}:{open_nup(p).default().selector}/romfs'
         return p
     f, rest = s
     m = SELECTOR.fullmatch(rest)
