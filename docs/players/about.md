@@ -13,9 +13,10 @@ written with an AI coding assistant (Claude) and tested by hand. Releases are on
 
 - **No Nintendo code, firmware, BIOS or keys.** The repository and the app contain none, and no game files are
   distributed with them.
-- **No console keys, no decryption of console containers.** Nothing in the project reads console keys or decrypts NSP,
-  XCI or NCA files: it reads only a dump folder (or a `.nup` file of one) that already holds the game's `exefs/` and
-  `romfs/` files, and rewrites a copy of the game's code on your own machine.
+- **No console keys, no decryption of retail containers.** Nothing in the project reads console keys or decrypts retail NSP,
+  XCI or NCA files. The Android reader can inspect a plaintext XCI's HFS0 container and plaintext NCA sections without keys;
+  encrypted retail XCI/NSP files still need to be unpacked into a dump folder (or a `.nup` file of one) that already holds the game's
+  `exefs/` and `romfs/` files, and the project rewrites a copy of the game's code on your own machine.
 - **Your own dump.** You need a dump of a game you own, made from your own console. The project does not explain how
   to obtain games and does not help with it.
 - **Not affiliated with or endorsed by Nintendo.** Nintendo Switch, Switch 2 and the game names are trademarks of

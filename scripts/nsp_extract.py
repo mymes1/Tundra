@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# Unpacks plaintext NSPs, as NSP Box (github.com/smarkyie/NSP-Box) writes them, into a dump folder in the flattened layout scripts/pack_dump.py reads. No keys: an
+# Unpacks plaintext NSPs, as NSP Box (github.com/smarkyie/NSP-Box) writes them, and plaintext XCIs into a dump folder in the flattened layout scripts/pack_dump.py reads. No keys: an
 # encrypted NCA, a patch and anything else this does not know is refused (dm/tools/nsp.py). An NSP Box game NSP is a complete snapshot of one version (the update is
 # already laid over the base), so it becomes updates/<version>/ (base/ for version 0): exefs/, romfs/, control/ (control.nacp, icon_<Language>.dat) and meta/<record>.cnmt;
 # a DLC NSP becomes dlc/<DLC title ID>/<version>/romfs/ with its record in meta/. An existing folder is never overwritten (that package is refused, nothing is written for it).
 # Each NCA's SHA-256 is checked against its name and the metadata record unless --no-verify.
-# Usage: nsp_extract.py <file.nsp>... --out <dump folder> [--no-verify]   (exit 1 on error)
+# Usage: nsp_extract.py <file.nsp|file.xci>... --out <dump folder> [--no-verify]   (exit 1 on error)
 import argparse, os, shutil, sys
 from pathlib import Path
 
@@ -50,7 +50,7 @@ def extract(path, out, verify=True, say=print):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Unpack plaintext NSPs (NSP Box) into a dump folder')
+    ap = argparse.ArgumentParser(description='Unpack plaintext NSPs or XCIs into a dump folder')
     ap.add_argument('nsp', nargs='+', type=Path)
     ap.add_argument('--out', required=True, type=Path, help='the dump folder (made if missing)')
     ap.add_argument('--no-verify', action='store_true', help='skip the SHA-256 check of each NCA (one less read of the NSP)')

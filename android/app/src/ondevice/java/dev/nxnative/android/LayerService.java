@@ -160,6 +160,7 @@ public final class LayerService extends Service {
     private void seed(String game, File root, File dump, String gameVersion, int procs) throws java.io.IOException {
         PackEngine engine = PackEngine.create(this);   // (first: it sets PackNative's context, which repo() needs)
         if (engine.simulated()) return;
+        dump = Nup.materializeForTools(dump, new File(root, "decrypted-source"));
         File list = new File(PackNative.repo(), "dm/games/" + game + "/shader_first.tsv"), done = new File(root, ".seeded-" + BuildConfig.NX_DMSH_VK_CHAIN);
         if (!list.isFile() || done.exists() || PackLock.layerStopAsked()) return;
         long version;
@@ -196,6 +197,7 @@ public final class LayerService extends Service {
     private void sample(String game, File work, File pack, File dump, String gameVersion, String old, int n, int first, int procs) throws java.io.IOException {
         PackEngine engine = PackEngine.create(this);
         if (engine.simulated()) return;
+        dump = Nup.materializeForTools(dump, new File(work, "decrypted-source"));
         long version;
         try { version = Long.parseLong(gameVersion == null ? "0" : gameVersion.trim()); } catch (NumberFormatException e) { return; }
         Profile prof = Profile.of(game);

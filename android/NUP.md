@@ -100,10 +100,10 @@ works (`/proc/self/fd/<n>` reopened by path is not reliable on every provider). 
 
 ## App (android/app)
 
-- The extension is lower case: tools and host split at `.nup:`; the app refuses `.NUP` with "rename it to .nup".
-- Add game asks "a folder" or "a .nup file" (system file picker, turned into its /storage path with All files access; a
+- Container extensions are lower case: tools and host split at `.nup:`, `.nsp:` or `.xci:`; the app refuses an upper-case extension and asks for the lower-case spelling.
+- Add game asks "a folder" or "a .nup/.nsp/.xci file" (system file picker, turned into its /storage path with All files access; a
   document with no such path, from Recent or Downloads, and every pick without All files access, is used where it is:
-  [A .nup used where it is](#a-nup-used-where-it-is)). A picked folder holding `.nup` files (or dump subfolders) adds
+  [A .nup used where it is](#a-nup-used-where-it-is)). A picked folder holding `.nup`/`.nsp`/`.xci` files (or dump subfolders) adds
   all of them (`PackFind.gamesIn`; a title without a profile in this APK is named in the summary). adb: `--es game <file.nup>`, or
   `--es add_game <file.nup or folder>` for Add game's own path. A `.nup`'s pack is looked for beside it and in `<title ID>-work/<any name>`
   of its folder and up to three folders above it (`PackFind`).
@@ -118,14 +118,30 @@ works (`/proc/self/fd/<n>` reopened by path is not reliable on every provider). 
   the version's main / main.npdm / RomFS, each module's build ID and the profile's `romfs_check` rows (`RomfsCheck`: the RomFS is that version's data).
 - Readiness: a "Game files" row per game (a `.nup` must open and pass its TOC hash).
 - Tests: `NupJvmTest` (javac + java, no Gradle runner yet; see its header): 293 checks on a synthetic `.nup`, 30 on the
-  real DKB one.
+  real DKB one. `dm/tools/tests/test_android_encrypted.py` runs `EncryptedNspJvmTest` with synthetic, non-retail NCA3/NSP/XCI fixtures.
 
-## A plaintext NSP, read where it is
+## A plaintext XCI or NSP, read where it is
 
-NSP Box (github.com/smarkyie/NSP-Box) writes a game or a DLC as an NSP of unsigned, unencrypted NCAs (a PFS0; no keys). The app reads one where it is, as it reads a
-`.nup`, with no copy and no unpacking: its files are byte ranges of the NSP (the NCAs' sections are stored plain), so each reader makes the TOC of a NUP file from
-the NSP and goes on as for a `.nup`. Names are the same with `.nsp` (`game.nsp:update/131072/romfs`). Not read: an encrypted (retail) NCA, a patch or delta
-record, an NCA no record names; the refusal says which.
+A game-card image (`.xci`) is an XCI header followed by an HFS0 root and nested `update`, `normal`, `secure` and `logo` partitions. The Android launcher and the
+native host walk the secure partition (normal is a development/test fallback), select its NCA files and synthesize the same NUP package tree used for a plain
+NSP: `game.xci:base/romfs` or `game.xci:update/<version>/romfs`. No XCI is unpacked or copied; the file plan keeps random reads in the source container.
+
+The Android app supports ordinary encrypted NCA3 sections when the user imports a matching `prod.keys` in **Settings › Switch keys**. A rights-ID NCA additionally
+needs the matching user-owned `title.keys`; importing that file in the same setting merges its rights-ID entries with the stored `prod.keys`. Both text files are
+parsed strictly and stored in the app's private files directory; no key is bundled in the APK and no key is downloaded. NCA headers use the header key, standard
+key-area content uses the selected master-key revision and application/ocean/system key-area key, and section reads use AES-XTS or AES-CTR. The same decrypting
+plan is used for ExeFS, RomFS, control, metadata and add-on content, including encrypted XCI partitions. A missing per-title key is reported specifically rather
+than treating the rights-ID content as damaged.
+
+Missing or malformed keys, a wrong/mismatched key set, unsupported BKTR/patch crypto, and unsupported content types are explicit refusals. A complete encrypted
+update NSP (an application snapshot with a non-zero version) can be picked directly and is exposed as `updates/<version>`; when a matching base container is
+beside it, the base is included automatically. Retail patch/delta NSPs still need BKTR application and are refused explicitly rather than being treated as a
+complete snapshot. Plaintext NSP/XCI and `.nup` continue to use the old no-key path. There is no real retail fixture or key file in this repository yet: the
+encrypted path is covered by synthetic/JVM crypto and structure tests; retail-fixture validation remains pending until a user supplies a legal test fixture.
+
+NSP Box (github.com/smarkyie/NSP-Box) writes a game or a DLC as an NSP of unsigned, unencrypted NCAs (a PFS0). The app reads one where it is, as it reads a
+`.nup`, with no copy and no unpacking; each synthetic NUP file record has either a raw view or a decrypting NCA view. Names are the same with `.nsp` (`game.nsp:update/131072/romfs`).
+A patch/delta record, BKTR relocation and NCA content the reader does not know are still refused; the refusal says which.
 
 - Package of a game NSP: `update/<version>` (a base-less update, flag 1: the NSP is a whole snapshot of that version, the update already laid over the base) or
   `base` for version 0; of a DLC NSP: `addon/<title ID>`. Version and title ID come from the content meta record (CNMT), the program ID from `main.npdm`.
@@ -154,4 +170,4 @@ Tests: `dm/tools/tests/test_nup_meta.py`.
 Tested with a `040074A01BF12000` dump (base, update 458752, add-on `040074a01bf13001`) as an official `.nup` and as a folder,
 and a `0400C3F00006E000` 1.8.0 dump (base only) as a `.nup` written by `dm/tools/nup_pack.py` (2026-11-05, on the phone: both
 reach their level from the `.nup` with no Prepare). Dump folders and test `.nup` files belong on the dump drive, not in the
-repository; a `.nup` is a full-size copy of a dump, so mind the free space before writing one.
+repository; a `.nup` is a full-size copy of a dump, so mind the free space before writing one. `dm/tools/tests/test_android_encrypted.py` builds only synthetic, non-retail NCA3/NSP/XCI bytes in a temporary directory and checks mixed XTS/CTR reads, title keys, XCI traversal, missing/wrong keys and duplicate precedence; it does not store a retail fixture or key.

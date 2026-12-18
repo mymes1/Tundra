@@ -1,5 +1,6 @@
 // Manual check of the host's NUP reader against a real dump (not in `make run`: it needs a dump and a .nup of it):
 //   make -C dm/host/tests GAME=<title ID> build/t_nup_dump && dm/host/tests/build/t_nup_dump <file>.nup:<selector> <RomFS folder of that package>
+// The same reader accepts a plaintext `.nsp` or `.xci` path; for example `<file>.xci:base/romfs`.
 // Mounts the package as rom: through hle_fs.c (as the game does) and reads every file of the folder through OpenFile / ReadFile in 1 MiB pieces,
 // comparing each with the folder's copy; then checks the image holds no file the folder lacks. Prints the time spent reading raw and compressed
 // files and the most the zstd cache held. Exit status 0 when every file matches.

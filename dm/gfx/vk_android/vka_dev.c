@@ -325,6 +325,11 @@ static int init_once(void) {
     V.divisor = x_div && fdiv.vertexAttributeInstanceRateDivisor; V.logic_op = f2.features.logicOp; V.dual_src = f2.features.dualSrcBlend; V.geom = f2.features.geometryShader;
     V.tess = f2.features.tessellationShader; V.depth_clamp = f2.features.depthClamp; V.fill_lines = f2.features.fillModeNonSolid; V.depth_bias_clamp = f2.features.depthBiasClamp;
     V.multi_vp = f2.features.multiViewport; V.a2c = 1; V.vstores = f2.features.vertexPipelineStoresAndAtomics; V.fstores = f2.features.fragmentStoresAndAtomics; V.mesh = x_mesh && fmesh.meshShader; V.task = V.mesh && fmesh.taskShader;
+    // Keep native compression as a fact, not a vendor assumption. ARM/Mali is logged separately for diagnostics;
+    // the texture path decides from textureCompressionBC on every device.
+    V.mali = V.props.vendorID == 0x13B5; // VK_VENDOR_ID_ARM (not present in some older Android headers)
+    V.texture_bc = f2.features.textureCompressionBC;
+    V.texture_astc = f2.features.textureCompressionASTC_LDR;
     if (!f12.timelineSemaphore || !f13.dynamicRendering) { VRED("the device lacks timeline semaphores (%d) or dynamic rendering (%d)", f12.timelineSemaphore, f13.dynamicRendering); return 0; }
     V.imageless = f12.imagelessFramebuffer;   // (enabled with the rest of f12)
     V.draw_count = f12.drawIndirectCount;
@@ -347,6 +352,10 @@ static int init_once(void) {
     VLOG("attachment feedback loops: %s", V.fb_loop ? "on (VK_EXT_attachment_feedback_loop_dynamic_state)" : "off (DM_VK_FB_LOOP=0 off)");
     VLOG("load/store op none: %s", x_lsn ? x_lsn : "not on this device");
     VLOG("image format list: %s", V.has_format_list ? (V.props.apiVersion >= VK_API_VERSION_1_2 ? "core (Vulkan 1.2+)" : "VK_KHR_image_format_list") : "not on this device");
+    { const char *e = getenv("DM_VK_BC_FALLBACK");
+      VLOG("texture compression: BC native %s, ASTC LDR %s; GPU vendor %s%s; CPU BC1-BC7 fallback %s (DM_VK_BC_FALLBACK=0 off)",
+           V.texture_bc ? "on" : "off", V.texture_astc ? "on" : "off", V.mali ? "ARM/Mali" : "other", V.mali ? " (vendor ID 0x13b5)" : "",
+           !V.texture_bc && !(e && !strcmp(e, "0")) ? "on" : "off"); }
     VLOG("conditional rendering: %s",
          !V.cond_render ? "not on this device"
          : VKA_ENV("DM_VK_CONDITIONAL_RENDER", 1) ? "on (VK_EXT_conditional_rendering; DM_VK_CONDITIONAL_RENDER=0 off)"
