@@ -71,18 +71,18 @@ static void nup_aux_free(void *p) {
     free(a->z); pthread_mutex_destroy(&a->lock); pthread_cond_destroy(&a->cv); free(a);
 }
 
-// "<file>.nup[:<selector>[/romfs]]" → the file's path in file (NUL-terminated) and the selector in sel ("" for none, "/romfs" dropped). 0 for a
-// spec that does not name a .nup.
+// "<file>.nup[:<selector>[/romfs]]" (also .nsp and plaintext .xci) → the file's path in file (NUL-terminated) and the selector in sel
+// ("" for none, "/romfs" dropped). 0 for a spec that does not name a supported container.
 static int nup_split(const char *spec, char *file, size_t fn, char *sel, size_t sn) {
     const char *c = NULL;
-    for (const char *p = spec; *p; p++) if (!strncmp(p, ".nup:", 5) || !strncmp(p, ".nsp:", 5)) c = p;   // a plaintext NSP is read as a NUP file (nsp_toc.h)
+    for (const char *p = spec; *p; p++) if (!strncmp(p, ".nup:", 5) || !strncmp(p, ".nsp:", 5) || !strncmp(p, ".xci:", 5)) c = p;   // plaintext NSP/XCI is read as a NUP image
     size_t L = strlen(spec);
     if (!c) {
-        if (L < 4 || (strcmp(spec + L - 4, ".nup") && strcmp(spec + L - 4, ".nsp"))) return 0;
+        if (L < 4 || (strcmp(spec + L - 4, ".nup") && strcmp(spec + L - 4, ".nsp") && strcmp(spec + L - 4, ".xci"))) return 0;
         if (L >= fn) return 0;
         memcpy(file, spec, L + 1); if (sn) sel[0] = 0; return 1;
     }
-    size_t flen = (size_t)(c - spec) + 4;
+    size_t flen = (size_t)(c - spec) + 4;   // .nup, .nsp and .xci are all four characters
     if (flen >= fn || strlen(c + 5) >= sn) return 0;
     memcpy(file, spec, flen); file[flen] = 0;
     strlcpy(sel, c + 5, sn);
@@ -117,20 +117,26 @@ static uint64_t nup_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return
 
 // Opens spec as an image; NULL with errno set (EINVAL for a file that is not a valid NUP or a selector naming no package) and a reason in why.
 static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
-    char file[1100], sel[128]; uint8_t sb[0x80]; uint8_t *toc = NULL; romfs_img *m = NULL; nup_aux *aux = NULL; uint32_t *queue = NULL; uint8_t *seen = NULL;
+    char file[1100], sel[128]; uint8_t sb[0x200]; uint8_t *toc = NULL; romfs_img *m = NULL; nup_aux *aux = NULL; uint32_t *queue = NULL; uint8_t *seen = NULL;
     int fd = -1, e = EINVAL; struct stat st;
 #define NUP_BAD(...) do { snprintf(why, wn, __VA_ARGS__); goto bad; } while (0)
     if (!nup_split(spec, file, sizeof file, sel, sizeof sel)) NUP_BAD("not a .nup path");
     if ((fd = nup_open_file(file)) < 0) { e = errno; NUP_BAD("cannot open %s", file); }
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !romfs_image_read(fd, sb, sizeof sb, 0)) { e = errno ? errno : EINVAL; NUP_BAD("cannot read the superblock (not a file?)"); }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x80 || !romfs_image_read(fd, sb, 0x80, 0)) { e = errno ? errno : EINVAL; NUP_BAD("cannot read the superblock (not a file?)"); }
     e = EINVAL;
+    // The XCI magic is at 0x100; ordinary NUP/NSP headers need only the 0x80-byte prefix.
+    if (st.st_size >= 0x200 && !romfs_image_read(fd, sb, 0x200, 0)) NUP_BAD("cannot read the XCI header");
     int nsp = !memcmp(sb, "PFS0", 4);   // a plaintext NSP: its TOC is made from it, its files are extents of it at any alignment (nsp_toc.h)
-    if (!nsp && memcmp(sb, "NUP\x01", 4)) NUP_BAD("not a NUP file (magic)");
+    size_t file_len = strlen(file);
+    int xci = file_len >= 4 && !strcmp(file + file_len - 4, ".xci") && st.st_size >= 0x200 && !memcmp(sb + 0x100, "HEAD", 4);   // a plaintext XCI: HFS0 is walked and its plaintext NCAs use the same synthetic TOC
+    if (!nsp && !xci && memcmp(sb, "NUP\x01", 4)) NUP_BAD("not a NUP file (magic)");
     uint16_t hsize; memcpy(&hsize, sb + 4, 2);
     uint64_t toc_off = nup_u64(sb + 8), toc_size = nup_u64(sb + 0x10), blob = nup_u64(sb + 0x38), fsize = nup_u64(sb + 0x40);
     uint32_t npk = nup_u32(sb + 0x48), sflags = nup_u32(sb + 0x4C);
-    if (nsp) {
-        if (!nsp_toc_build(fd, (uint64_t)st.st_size, &toc, &toc_size, &npk, why, wn)) { e = EINVAL; goto bad; }
+    if (nsp || xci) {
+        int built = nsp ? nsp_toc_build(fd, (uint64_t)st.st_size, &toc, &toc_size, &npk, why, wn)
+                        : xci_toc_build(fd, (uint64_t)st.st_size, &toc, &toc_size, &npk, why, wn);
+        if (!built) { e = EINVAL; goto bad; }
         blob = 0; fsize = (uint64_t)st.st_size;
     } else {
     if (hsize < 0x80 || toc_off != hsize || blob % 16 || toc_size < 0x30 || toc_size > (1ull << 31) || blob < toc_off + toc_size || fsize != (uint64_t)st.st_size)
@@ -196,7 +202,7 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
               else {
                   uint64_t size = nup_u64(r + 8), xo = nup_u64(r + 0x10), xs = nup_u64(r + 0x18); uint8_t codec = r[0x40];
                   if (codec > 1) NUP_BAD("unknown codec %u", codec);
-                  if (size && (xo < blob || (xo % 16 && !nsp) || xs > fsize - xo || xo > fsize)) NUP_BAD("a file's extent is out of bounds");
+                  if (size && (xo < blob || (xo % 16 && !nsp && !xci) || xs > fsize - xo || xo > fsize)) NUP_BAD("a file's extent is out of bounds");
                   if (!codec && xs != size) NUP_BAD("a raw file's extent is not its size");
                   if (codec == 1) { if (!xs) NUP_BAD("an empty zstd extent"); nz++; }
               }

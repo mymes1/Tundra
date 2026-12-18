@@ -330,7 +330,7 @@ final class Pack {
         if (Nup.isNup(game)) {
             try {
                 Nup n = Nup.open(game);
-                if (n.base() == null && n.newest() == null && game.getName().endsWith(Nup.EXT_NSP))
+                if (n.base() == null && n.newest() == null && (game.getName().endsWith(Nup.EXT_NSP) || game.getName().endsWith(Nup.EXT_XCI)))
                     throw new Nsp.Refused(Nsp.DLC_ONLY, game.getName() + " has neither a base package nor an update");
                 return n.programId();
             } catch (Nsp.Refused e) {
@@ -527,15 +527,21 @@ final class Pack {
                     // not a .nup name: only the game's own, which has not got it
                 }
             }
-            if (target != null) out.put(e.getKey() + (target.getName().endsWith(Nup.EXT_NSP) ? Nup.EXT_NSP : Nup.EXT), target.getPath());
+            if (target != null) out.put(e.getKey() + containerExt(target), target.getPath());
             else if (skipped != null) skipped.add("add-on " + e.getKey() + " (pack.tsv aoc row " + e.getValue() + ") is in neither " + game.getName() + " nor the .nup the row names: the game runs without it");
         }
         if (nup) addedAfter(game, out);
         return out;
     }
 
+    /** The lower-case container extension to preserve in a DM_AOC_DIR link (including an XCI DLC image). */
+    private static String containerExt(File f) {
+        String e = Nup.extOf(f == null ? null : f.getName());
+        return e == null ? Nup.EXT : e;
+    }
+
     /**
-     * The add-ons the game's .nup or the .nup / NSP files beside it hold that pack.tsv has no aoc row for (Prepare writes the rows from what it finds, once: a DLC put
+     * The add-ons the game's .nup, XCI or NSP files beside it hold that pack.tsv has no aoc row for (Prepare writes the rows from what it finds, once: a DLC put
      * beside the game after Prepare had a Storage entry, and no link, so the game saw no DLC until Prepare ran again, Forgejo #410). Linked as the rows' are (the game's
      * own .nup first, else the first companion that holds the index); an index with a row is left to its row. Add-ons of this game only (title ID = the game's + 0x1000 + index)
      */
@@ -550,8 +556,8 @@ final class Pack {
                 for (Nup.Pkg p : Nup.open(f).of(Nup.ADDON)) {
                     long idx = p.titleId - app - 0x1000;
                     if (idx <= 0 || idx > 2000 || p.romfsDir == Nup.NONE || aoc.containsKey((int) idx)) continue;
-                    String key = idx + (f.getName().endsWith(Nup.EXT_NSP) ? Nup.EXT_NSP : Nup.EXT);
-                    if (!out.containsKey(idx + Nup.EXT) && !out.containsKey(idx + Nup.EXT_NSP)) out.put(key, f.getPath());
+                    String key = idx + containerExt(f);
+                    if (!out.containsKey(idx + Nup.EXT) && !out.containsKey(idx + Nup.EXT_NSP) && !out.containsKey(idx + Nup.EXT_XCI)) out.put(key, f.getPath());
                 }
             } catch (IOException | RuntimeException e) {
                 // unreadable: not this game's add-on

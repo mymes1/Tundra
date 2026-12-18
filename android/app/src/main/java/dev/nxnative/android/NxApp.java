@@ -21,6 +21,8 @@ public final class NxApp extends Application {
             }
         };
         PickedNup.install(this);
+        NupLinks.install(this);
+        SwitchKeysStore.install(this);
         ShaderLibs.appFiles = getExternalFilesDir(null);   // where the games' temporary folders are: the shader layer's fallback (ShaderLibs.layerWritable)
         Readiness.minSdk = BuildConfig.NX_MIN_SDK;
         applyTheme(this);

@@ -59,7 +59,8 @@ final class GameDelete {
             Game.save(a, list);
         }
         Covers.delete(g.orderId());   // the player's own cover picture goes with the game
-        PickedNup.forget(a, new File(g.gameDir));   // a .nup used where it is: its read permission goes back (another entry of it keeps it)
+        PickedNup.forget(a, new File(g.gameDir));   // a container used where it is: its read permission goes back (another entry of it keeps it)
+        NupLinks.forget(a, new File(g.gameDir));
         a.refresh();
         AlertDialog wait = new PadFocus.Builder(a).setMessage(Tx.s(R.string.game_removing)).setCancelable(false).show();
         android.content.Context app = a.getApplicationContext();

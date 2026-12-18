@@ -1,4 +1,4 @@
-// A plaintext NSP (NSP Box: a PFS0 of unsigned NCAs, dm/tools/nsp.py) read where it is: nsp_toc_build makes the TOC of a NUP file (SPEC §3) that describes it, every
+// A plaintext NSP (NSP Box: a PFS0 of unsigned NCAs) or plaintext XCI (HFS0 secure partition, dm/tools/nsp.py) read where it is: nsp_toc_build makes the TOC of a NUP file (SPEC §3) that describes it, every
 // RomFS file a raw extent of the NSP, and nup_image.h goes on with it as it does with the TOC of a .nup (a package: update/<version> for a game of that version, base for
 // version 0, addon/<title ID> for a DLC; each with only its RomFS: the host reads no ExeFS or control data from a container). No keys: an NCA whose header is not
 // plain "NCA3", a section that is encrypted, and a content record of a patch are refused. Layout and checks follow dm/tools/nsp.py:
@@ -17,6 +17,7 @@ typedef struct { uint64_t off, size; int romfs; } nsp_sec;   // a section's data
 static int nsp_rd(int fd, uint64_t fsize, void *b, uint64_t n, uint64_t off) { return off <= fsize && n <= fsize - off && romfs_image_read(fd, b, (size_t)n, (off_t)off); }
 static uint32_t nsp_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t nsp_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static int nsp_ends(const char *s, const char *tail) { size_t a = strlen(s), b = strlen(tail); return a >= b && !strcmp(s + a - b, tail); }
 
 // The entries of the PFS0 at base (size bytes); *out is malloc'd. 0 with why set on a failure
 static int nsp_pfs(int fd, uint64_t fsize, uint64_t base, uint64_t size, nsp_ent **out, uint32_t *cnt, char *why, size_t wn) {
@@ -142,11 +143,10 @@ static int nsp_romfs(int fd, uint64_t fsize, nsp_b *b, uint64_t off, uint64_t si
 }
 
 // Builds the TOC (malloc'd, *toc_size bytes) and the package count. 0 with why on a failure
-static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_size, uint32_t *npk, char *why, size_t wn) {
-    nsp_ent *ents = NULL; uint32_t ne = 0; nsp_b b; memset(&b, 0, sizeof b);
+static int nsp_toc_build_entries(int fd, uint64_t fsize, nsp_ent *ents, uint32_t ne, uint8_t **toc, uint64_t *toc_size, uint32_t *npk, char *why, size_t wn) {
+    nsp_b b; memset(&b, 0, sizeof b);
     struct { uint64_t tid; uint32_t ver, root, romfs; uint8_t kind, flags; } pk[64]; uint32_t np = 0;
     int ok = 0;
-    if (!nsp_pfs(fd, fsize, 0, fsize, &ents, &ne, why, wn)) goto done;
     for (uint32_t i = 0; i < ne; i++) {
         size_t L = strlen(ents[i].name);
         if (L < 9 || strcmp(ents[i].name + L - 9, ".cnmt.nca")) continue;
@@ -210,6 +210,75 @@ static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_si
         *toc = t; *toc_size = total; *npk = np; ok = 1;
     }
 done:
-    free(ents); free(b.d); free(b.f); free(b.k); free(b.pool);
+    free(b.d); free(b.f); free(b.k); free(b.pool);
     return ok;
+}
+
+
+// Builds a TOC from a plaintext NSP's root PFS0.
+static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_size, uint32_t *npk, char *why, size_t wn) {
+    nsp_ent *ents = NULL; uint32_t ne = 0;
+    if (!nsp_pfs(fd, fsize, 0, fsize, &ents, &ne, why, wn)) return 0;
+    int ok = nsp_toc_build_entries(fd, fsize, ents, ne, toc, toc_size, npk, why, wn);
+    free(ents);
+    return ok;
+}
+
+
+// HFS0 uses the same table shape as PFS0 but a 0x40-byte entry and a different magic. The returned offsets are absolute in the XCI.
+static int xci_hfs(int fd, uint64_t fsize, uint64_t base, uint64_t size, nsp_ent **out, uint32_t *cnt, char *why, size_t wn) {
+    uint8_t h[0x10]; *out = NULL; *cnt = 0;
+    if (size < 0x10 || !nsp_rd(fd, fsize, h, 0x10, base) || memcmp(h, "HFS0", 4)) { snprintf(why, wn, "not an HFS0 partition"); return 0; }
+    uint32_t n = nsp_u32(h + 4), ss = nsp_u32(h + 8);
+    if (n > (1u << 20) || 0x10 + 0x40ull * n + ss > size) { snprintf(why, wn, "the HFS0 header is cut off"); return 0; }
+    uint8_t *tab = malloc(0x40ull * n + ss + 1); nsp_ent *e = calloc(n ? n : 1, sizeof *e);
+    if (!tab || !e) { free(tab); free(e); snprintf(why, wn, "out of memory"); return 0; }
+    if (!nsp_rd(fd, fsize, tab, 0x40ull * n + ss, base + 0x10)) { free(tab); free(e); snprintf(why, wn, "cannot read the HFS0 table"); return 0; }
+    const uint8_t *str = tab + 0x40ull * n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t off = nsp_u64(tab + 0x40ull * i), sz = nsp_u64(tab + 0x40ull * i + 8); uint32_t no = nsp_u32(tab + 0x40ull * i + 16);
+        if (no >= ss || off > size - (0x10 + 0x40ull * n + ss) || sz > size - (0x10 + 0x40ull * n + ss) - off) { free(tab); free(e); snprintf(why, wn, "HFS0 entry %u is outside it", i); return 0; }
+        size_t L = strnlen((const char *)str + no, ss - no);
+        if (!L || L >= sizeof e[i].name || memchr(str + no, '/', L) || memchr(str + no, '\0', L)) { free(tab); free(e); snprintf(why, wn, "HFS0 entry %u has a bad name", i); return 0; }
+        for (uint32_t j = 0; j < i; j++) if (!strcmp(e[j].name, (const char *)str + no)) { free(tab); free(e); snprintf(why, wn, "HFS0 entry %u repeats a name", i); return 0; }
+        memcpy(e[i].name, str + no, L); e[i].off = base + 0x10 + 0x40ull * n + ss + off; e[i].size = sz;
+    }
+    free(tab); *out = e; *cnt = n; return 1;
+}
+
+// A plaintext XCI: HEAD at 0x100, root HFS0 at header offset 0x130, and its secure (normal as a development fallback) HFS0's NCAs.
+// Encrypted retail NCAs fail in nsp_nca with the same no-key diagnostic as a plaintext NSP; callers add the XCI name to that diagnostic.
+static int xci_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_size, uint32_t *npk, char *why, size_t wn) {
+    uint8_t h[0x200]; nsp_ent *root = NULL, *entries = NULL; uint32_t nr = 0, ne = 0; int ok = 0;
+    if (fsize < sizeof h || !nsp_rd(fd, fsize, h, sizeof h, 0) || memcmp(h + 0x100, "HEAD", 4)) { snprintf(why, wn, "not an XCI game-card header"); goto done; }
+    uint64_t ro = nsp_u64(h + 0x130), rhs = nsp_u64(h + 0x138);
+    if (ro > fsize || rhs < 0x10 || rhs > fsize - ro || !xci_hfs(fd, fsize, ro, fsize - ro, &root, &nr, why, wn)) goto done;
+    { uint8_t rh[0x10]; uint32_t rn, rss;
+      if (!nsp_rd(fd, fsize, rh, sizeof rh, ro) || memcmp(rh, "HFS0", 4)) { snprintf(why, wn, "the XCI root is not HFS0"); goto done; }
+      rn = nsp_u32(rh + 4); rss = nsp_u32(rh + 8);
+      if (rhs != 0x10 + 0x40ull * rn + rss) { snprintf(why, wn, "the XCI root HFS0 header size is wrong"); goto done; }
+    }
+    nsp_ent *secure = NULL, *normal = NULL;
+    for (uint32_t i = 0; i < nr; i++) { if (!strcmp(root[i].name, "secure")) secure = &root[i]; else if (!strcmp(root[i].name, "normal")) normal = &root[i]; }
+    if (secure && !xci_hfs(fd, fsize, secure->off, secure->size, &entries, &ne, why, wn)) goto done;
+    // Keep only NCA files. A secure partition with no metadata is not a complete package; try normal for development/test XCIs.
+    uint32_t nmeta = 0, nnca = 0;
+    for (uint32_t i = 0; i < ne; i++) if (nsp_ends(entries[i].name, ".nca")) { nnca++; if (nsp_ends(entries[i].name, ".cnmt.nca")) nmeta++; }
+    if ((!entries || !nmeta) && normal) {
+        free(entries); entries = NULL; ne = 0;
+        if (!xci_hfs(fd, fsize, normal->off, normal->size, &entries, &ne, why, wn)) goto done;
+    }
+    if (!entries) { snprintf(why, wn, "secure/normal has no HFS0 content"); goto done; }
+    // Compact the HFS0 list in place, refusing a repeated NCA name after compaction.
+    uint32_t w = 0; nmeta = 0; nnca = 0;
+    for (uint32_t i = 0; i < ne; i++) if (nsp_ends(entries[i].name, ".nca")) {
+        for (uint32_t j = 0; j < w; j++) if (!strcmp(entries[j].name, entries[i].name)) { snprintf(why, wn, "NCA %s occurs twice", entries[i].name); goto done; }
+        if (nsp_ends(entries[i].name, ".cnmt.nca")) nmeta++;
+        entries[w++] = entries[i]; nnca++;
+    }
+    ne = w;
+    if (!nnca || !nmeta) { snprintf(why, wn, "secure/normal has no complete plaintext game metadata"); goto done; }
+    ok = nsp_toc_build_entries(fd, fsize, entries, ne, toc, toc_size, npk, why, wn);
+done:
+    free(root); free(entries); return ok;
 }
