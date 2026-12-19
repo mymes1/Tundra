@@ -45,7 +45,8 @@ import java.util.Locale;
  * readable width, centered on a wide window. The activity handles rotation itself (configChanges), so a size change builds the page again (onConfigurationChanged).
  */
 public final class MainActivity extends Activity {
-    private static final int PICK_GAME = 1, PICK_PACK = 2, PICK_DLL = 3, PICK_DRIVER = 4, PICK_NUP = 5, PICK_NUP_HERE = 6;
+    // Keep key import distinct from ReadinessActivity.REQUEST (7), which shares MainActivity's result callback.
+    private static final int PICK_GAME = 1, PICK_PACK = 2, PICK_DLL = 3, PICK_DRIVER = 4, PICK_NUP = 5, PICK_NUP_HERE = 6, PICK_KEYS = 8, PICK_UPDATE = 90;
 
     private final List<Game> games = new ArrayList<>();
     private LinearLayout gameBox;   // the game cards (refresh)
@@ -62,6 +63,10 @@ public final class MainActivity extends Activity {
     private File pendingGame;   // a game folder (or .nup) waiting for its pack folder
     private String pendingId;
     private File pendingPackPick;   // the pack folder the user just picked (remembered in Prefs once it is accepted)
+    private Pick updateBasePick;    // a base NSP waiting for the optional follow-up update picker
+    private List<String> updateReplace;
+    private File updateRecheckGame; // the base is being re-checked after an update was attached
+    private List<String> updateRecheckReplace;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -688,6 +693,8 @@ public final class MainActivity extends Activity {
         advRow.value(AdvancedSettings.count(this, null) == 0 ? Tx.s(R.string.common_search_every_switch_each_starts) : Tx.n(R.plurals.common_n_set, AdvancedSettings.count(this, null), AdvancedSettings.count(this, null)));
         sys.addView(advRow.view);
         sys.addView(new Ui.Setting(this, "📁", Tx.s(R.string.common_folders), v -> Folders.dialog(this)).value(Tx.s(R.string.common_game_pack_and_save_folders)).chevron(this).view);
+        Ui.Setting keysRow = new Ui.Setting(this, "🔑", Tx.s(R.string.settings_switch_keys), v -> pickKeys()).value(keysLabel()).chevron(this);
+        sys.addView(keysRow.view);
         sys.addView(new Ui.Setting(this, "🧹", Tx.s(R.string.settings_storage), v -> StorageUi.dialog(this)).value(Tx.s(R.string.settings_remove_leftovers_and_old_files)).chevron(this).view);   // (StorageUi.java)
         // some phones stop or slow a background job once the screen is off (GitHub discussion 58): Home keeps the screen on while preparing (Ondevice), the service its wake lock
         sys.addView(new Ui.Setting(this, "🔆", Tx.s(R.string.settings_keep_the_screen_on_while), null).toggle(this, Prefs.keepScreenPreparing(this), (b, on) -> Prefs.keepScreenPreparing(this, on))
@@ -1614,7 +1621,7 @@ public final class MainActivity extends Activity {
         startActivityForResult(i, request);
     }
 
-    /** Add game: the dump is a folder (base/, updates/) or one .nup file (NUP.md); the user says which, then the system picker opens for it */
+    /** Add game: the dump is a folder (base/, updates/) or one .nup/.nsp/.xci container (NUP.md); the user says which, then the system picker opens for it */
     void addGame() {
         if (!Environment.isExternalStorageManager()) { addWithoutAccess(); return; }
         new PadFocus.Builder(this).setTitle(Tx.s(R.string.home_add_game_your_dump_is))
@@ -1676,7 +1683,10 @@ public final class MainActivity extends Activity {
                     else list.add(new Game(g.titleId, g.name, game.getPath(), g.packDir, g.used));
                     Game.save(this, list);
                 }
-                if (!game.getPath().equals(g.gameDir)) PickedNup.forget(this, new File(g.gameDir));   // the old .nup's permission, when it was one used where it is
+                if (!game.getPath().equals(g.gameDir)) {
+                    PickedNup.forget(this, new File(g.gameDir));   // the old container's permission, when it was one used where it is
+                    NupLinks.forget(this, new File(g.gameDir));
+                }
             } else if (!game.getPath().equals(g.gameDir)) PickedNup.forget(this, game);   // a picked file of another game: not kept
             String fe = err;
             runOnUiThread(() -> {
@@ -1717,6 +1727,33 @@ public final class MainActivity extends Activity {
      * The system file picker for a .nup; its document is turned into its /storage path (PathUtil.documentToPath), as a picked folder is. A document without such a path
      * (Recent, Downloads) is used where it is (PickedNup), so the picker asks for a lasting read permission too
      */
+    private String keysLabel() {
+        try {
+            SwitchKeys.KeySet k = SwitchKeysStore.load(this);
+            return k == null ? Tx.s(R.string.settings_no_prod_keys) : Tx.s(R.string.settings_prod_keys_imported, k.count());
+        } catch (IOException e) {
+            return Tx.s(R.string.settings_prod_keys_malformed);
+        }
+    }
+
+    private void pickKeys() {
+        Toast.makeText(this, Tx.s(R.string.settings_switch_keys_pick_hint), Toast.LENGTH_LONG).show();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(i, PICK_KEYS);
+    }
+
+    private void importKeys(Uri uri) {
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("the file picker returned no data");
+            SwitchKeys.KeySet k = SwitchKeysStore.importFile(this, in);
+            Toast.makeText(this, Tx.s(R.string.settings_prod_keys_imported, k.count()), Toast.LENGTH_LONG).show();
+            build();
+        } catch (IOException e) {
+            Toast.makeText(this, Tx.s(R.string.settings_prod_keys_import_failed, e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void pickNup() {
         Toast.makeText(this, Tx.s(R.string.home_pick_your_game_s_nup), Toast.LENGTH_LONG).show();
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
@@ -1729,8 +1766,10 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (Ondevice.activityResult(this, request, result, data)) return;
         if (Covers.activityResult(this, request, result, data)) return;
+        if (request == PICK_UPDATE) { updateResult(result, data); return; }
         if (request == ReadinessActivity.REQUEST) { if (result == ReadinessActivity.FIX_DRIVER) GpuDriver.dialog(this, PICK_DRIVER); return; }   // its "Pick a GPU driver"
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_KEYS) { importKeys(data.getData()); return; }
         if (request == UsersUi.PICK_PHOTO) {   // a player's own picture
             if (usersEdit != null && !UsersUi.setPhoto(this, usersEdit, data.getData())) Toast.makeText(this, Tx.s(R.string.settings_that_picture_could_not_be_read), Toast.LENGTH_LONG).show();
             userChanged();
@@ -1808,7 +1847,7 @@ public final class MainActivity extends Activity {
     /**
      * Add game for one or more games: each is identified off the main thread (a .nup's TOC is hashed) with its best pack (Folders.find: the picked folder,
      * the app's, beside the game, &lt;id&gt;-work/&lt;any&gt; above it) and checked (PackCheck.blocking), then added on the main thread. A game with a pack that plays
-     * now or after the automatic shader update is added with it, with no question. single: one picked game, as before: a dump without such a pack goes to Prepare
+     * now or after the automatic shader update is added with it, with no question except an encrypted base-only NSP's explicit update choice. single: one picked game, as before: a dump without such a pack goes to Prepare
      * (Ondevice asks first; it offers an existing pack folder or Import pack… too), a one-version folder to the pack folder picker, and a problem is one message.
      * Several (a picked folder's games): a dump without a usable pack gets a card with its Prepare button (one job at a time is the user's to start), and one
      * message sums up what was added, what this app cannot run and what needs Prepare.
@@ -1853,31 +1892,33 @@ public final class MainActivity extends Activity {
     private void added(List<Pick> picks, boolean single) {
         if (single) {
             Pick k = picks.get(0);
+            if (updateRecheckGame != null && updateRecheckGame.getAbsoluteFile().equals(k.game.getAbsoluteFile())) {
+                List<String> replace = updateRecheckReplace;
+                updateRecheckGame = null;
+                updateRecheckReplace = null;
+                if (k.error == null) finishSingle(k, replace);
+                else {
+                    if (k.plain != null) {
+                        int title = Nup.EXT_XCI.equals(Nup.extOf(k.game.getName())) ? R.string.home_cannot_use_this_xci : R.string.home_cannot_use_this_nsp;
+                        Ui.explain(this, Tx.s(title), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                    } else error(k.error);
+                }
+                return;
+            }
             if (k.error != null) {
-                if (k.plain != null) Ui.explain(this, Tx.s(R.string.home_cannot_use_this_nsp), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                if (k.plain != null) {
+                    int title = Nup.EXT_XCI.equals(Nup.extOf(k.game.getName())) ? R.string.home_cannot_use_this_xci : R.string.home_cannot_use_this_nsp;
+                    Ui.explain(this, Tx.s(title), k.plain, k.error).setPositiveButton(android.R.string.ok, null).show();
+                }
                 else error(k.error);
                 return;
             }
             askReplace(k.name, k.game, k.others, replace -> {
-                if (k.pack != null) { addWithPack(k.game, k.id, k.pack.dir, replace); return; }
-                if (replace != null) removeEntries(replace);   // the user chose this dump: the other's card goes now (nothing is deleted), this one's comes with its pack
-                if (k.found != null && k.found.error == null) {
-                    if (k.found.build >= 0 && k.found.build != k.found.version)
-                        android.util.Log.i("nxnative", "Add game: " + k.game.getName() + " " + DumpLayout.name(k.found.version) + " is " + Profile.of(k.id).buildName(k.found.build) + " by its build IDs");
-                    Ondevice.prepare(this, k.game, false);
-                    return;
-                }   // a dump of a supported build: Prepare makes its pack
-                if (k.found != null && k.found.otherBuild) { Ondevice.prepare(this, k.game, false); return; }   // a build this app does not list: Prepare says so and offers Try anyway
-                pendingGame = k.game;
-                pendingId = k.id;
-                String what = Nup.isNup(k.game) ? ".nup" : "folder";
-                // Why Prepare cannot start from it (another build than this app's, an incomplete dump), plainly; a pack made elsewhere can still be picked
-                String why = k.found != null && k.found.error != null ? k.found.error
-                        : Tx.s(R.string.home_no_pack_found_for_this, what);
-                Ui.explain(this, Tx.s(R.string.home_no_pack_for_this_what, what), Tx.s(R.string.home_pick_a_pack_folder_hint, why, what),
-                                k.found != null ? k.found.detail : "")
-                        .setPositiveButton(android.R.string.ok, null)
-                        .setNeutralButton(Tx.s(R.string.home_pick_a_pack_folder), (d, w) -> pickFolder(PICK_PACK, Tx.s(R.string.home_pick_the_pack_folder_android))).show();
+                if (baseNspWithoutUpdate(k.game)) {
+                    updateBasePick = k;
+                    updateReplace = replace;
+                    showUpdateChoice();
+                } else finishSingle(k, replace);
             });
             return;
         }
@@ -1907,6 +1948,147 @@ public final class MainActivity extends Activity {
         new PadFocus.Builder(this).setTitle(ok.isEmpty() && prepare.isEmpty() ? Tx.s(R.string.home_no_game_added) : Tx.s(R.string.home_games_added)).setMessage(m).setPositiveButton(android.R.string.ok, null).show();
     }
 
+    /** Adds the single picked game after the optional update-container step has finished. */
+    private void finishSingle(Pick k, List<String> replace) {
+        if (k.pack != null) { addWithPack(k.game, k.id, k.pack.dir, replace); return; }
+        if (replace != null) removeEntries(replace);   // the user chose this dump: the other's card goes now (nothing is deleted), this one's comes with its pack
+        if (k.found != null && k.found.error == null) {
+            if (k.found.build >= 0 && k.found.build != k.found.version)
+                android.util.Log.i("nxnative", "Add game: " + k.game.getName() + " " + DumpLayout.name(k.found.version) + " is " + Profile.of(k.id).buildName(k.found.build) + " by its build IDs");
+            Ondevice.prepare(this, k.game, false);
+            return;
+        }   // a dump of a supported build: Prepare makes its pack
+        if (k.found != null && k.found.otherBuild) { Ondevice.prepare(this, k.game, false); return; }   // a build this app does not list: Prepare says so and offers Try anyway
+        pendingGame = k.game;
+        pendingId = k.id;
+        String what = Nup.isNup(k.game) ? ".nup" : "folder";
+        // Why Prepare cannot start from it (another build than this app's, an incomplete dump), plainly; a pack made elsewhere can still be picked
+        String why = k.found != null && k.found.error != null ? k.found.error
+                : Tx.s(R.string.home_no_pack_found_for_this, what);
+        Ui.explain(this, Tx.s(R.string.home_no_pack_for_this_what, what), Tx.s(R.string.home_pick_a_pack_folder_hint, why, what),
+                        k.found != null ? k.found.detail : "")
+                .setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton(Tx.s(R.string.home_pick_a_pack_folder), (d, w) -> pickFolder(PICK_PACK, Tx.s(R.string.home_pick_the_pack_folder_android))).show();
+    }
+
+    /** A base NSP with no update in itself gets the explicit follow-up update option. */
+    private boolean baseNspWithoutUpdate(File game) {
+        if (!Nup.EXT_NSP.equals(Nup.extOf(game.getName()))) return false;
+        try {
+            Nup n = Nup.open(game);
+            return n.encryptedContainer() && n.base() != null && n.of(Nup.UPDATE).isEmpty() && !NupLinks.has(this, game);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void showUpdateChoice() {
+        if (updateBasePick == null) return;
+        new PadFocus.Builder(this).setTitle(Tx.s(R.string.home_add_update_nsp_title))
+                .setMessage(Tx.s(R.string.home_add_update_nsp_message))
+                .setPositiveButton(Tx.s(R.string.home_pick_update_nsp), (d, w) -> pickUpdate())
+                .setNeutralButton(Tx.s(R.string.home_use_base_only), (d, w) -> finishWithoutUpdate())
+                .setNegativeButton(Tx.s(R.string.common_cancel), (d, w) -> {
+                    updateBasePick = null;
+                    updateReplace = null;
+                }).show();
+    }
+
+    private void finishWithoutUpdate() {
+        Pick base = updateBasePick;
+        List<String> replace = updateReplace;
+        updateBasePick = null;
+        updateReplace = null;
+        if (base != null) {
+            NupLinks.forget(this, base.game);
+            finishSingle(base, replace);
+        }
+    }
+
+    private void pickUpdate() {
+        Toast.makeText(this, Tx.s(R.string.home_pick_update_nsp), Toast.LENGTH_LONG).show();
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("content://com.android.externalstorage.documents/document/primary%3A"));
+        startActivityForResult(i, PICK_UPDATE);
+    }
+
+    private void updateResult(int result, Intent data) {
+        if (updateBasePick == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) { finishWithoutUpdate(); return; }
+        Uri u = data.getData();
+        String path = PathUtil.documentToPath(u);
+        if (path != null) { attachUpdate(new File(path)); return; }
+        new Thread(() -> {
+            File f = null; String err = null;
+            try { f = PickedNup.picked(this, u); } catch (IOException e) { err = e.getMessage(); }
+            File picked = f; String problem = err;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                if (picked == null) updateProblem(problem);
+                else attachUpdate(picked);
+            });
+        }, "nx-pick-update").start();
+    }
+
+    private void attachUpdate(File update) {
+        Pick base = updateBasePick;
+        if (base == null) return;
+        if (!Nup.EXT_NSP.equals(Nup.extOf(update.getName()))) {
+            updateProblem("Pick an update .nsp file (lower-case .nsp).\n" + update.getName());
+            return;
+        }
+        if (update.getAbsoluteFile().equals(base.game.getAbsoluteFile())) {
+            updateProblem("The update must be a separate .nsp from the base.");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                Nup baseContainer = Nup.open(base.game);
+                Nup n = Nup.open(update, baseContainer);
+                if (!Nup.matchesUpdate(baseContainer, n) || !base.id.equalsIgnoreCase(n.programId()))
+                    throw new IOException(update.getName() + " has no update package for " + base.id + ". Pick the update NSP for this base game.");
+                runOnUiThread(() -> updateAccepted(base, update));
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> updateProblem(e.getMessage()));
+            }
+        }, "nx-check-update").start();
+    }
+
+    private void updateAccepted(Pick base, File update) {
+        if (updateBasePick != base) return;
+        try {
+            NupLinks.link(this, base.game, update);
+            List<String> replace = updateReplace;
+            updateBasePick = null;
+            updateReplace = null;
+            updateRecheckGame = base.game;
+            updateRecheckReplace = replace;
+            Toast.makeText(this, Tx.s(R.string.home_update_nsp_added), Toast.LENGTH_LONG).show();
+            addAll(List.of(base.game), true);
+        } catch (RuntimeException e) {
+            updateProblem(e.getMessage());
+        }
+    }
+
+    private void updateProblem(String detail) {
+        Pick base = updateBasePick;
+        List<String> replace = updateReplace;
+        updateBasePick = null;
+        updateReplace = null;
+        if (base == null) return;
+        Ui.explain(this, Tx.s(R.string.home_cannot_use_this_update_nsp), detail == null ? "The update NSP could not be opened." : detail, base.game.getPath())
+                .setPositiveButton(Tx.s(R.string.home_use_base_only), (d, w) -> {
+                    NupLinks.forget(this, base.game);
+                    finishSingle(base, replace);
+                })
+                .setNeutralButton(Tx.s(R.string.home_pick_update_nsp), (d, w) -> {
+                    updateBasePick = base;
+                    updateReplace = replace;
+                    pickUpdate();
+                }).show();
+    }
+
     /**
      * Another dump of a game that is on the list (another file, another build or one that cannot be told): asks whether this one replaces it (its list entry
      * only; nothing is deleted) or both are kept. then gets the entries' game paths to replace, or null to keep them; nothing to ask: null at once
@@ -1930,6 +2112,7 @@ public final class MainActivity extends Activity {
             list.removeIf(x -> gameDirs.contains(x.gameDir));
             Game.save(this, list);
         }
+        for (String gameDir : gameDirs) NupLinks.forget(this, new File(gameDir));
         refresh();
     }
 
@@ -2000,7 +2183,8 @@ public final class MainActivity extends Activity {
                     List<Game> list = Game.load(this);
                     list.removeIf(x -> x.gameDir.equals(g.gameDir));
                     Game.save(this, list);
-                    PickedNup.forget(this, new File(g.gameDir));   // a .nup used where it is: its read permission goes back (another entry of it keeps it)
+                    PickedNup.forget(this, new File(g.gameDir));   // a container used where it is: its read permission goes back (another entry of it keeps it)
+                    NupLinks.forget(this, new File(g.gameDir));
                     refresh();
                 });
     }

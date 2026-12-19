@@ -109,6 +109,8 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
     int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface;
+    int mali;                                       // ARM GPU vendor (telemetry only; capabilities are never inferred from the vendor name)
+    int texture_bc, texture_astc;                  // core texture-compression features returned by vkGetPhysicalDeviceFeatures2
     int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, vka_texlimit.h)
     int cal_ts;                                     // VK_KHR / EXT_calibrated_timestamps: GPU timestamps can be put on the host clock (vka_exec.c DM_VK_TSCAL)
     int has_store_op_none;                          // VK_KHR_load_store_op_none or VK_EXT_load_store_op_none: VK_ATTACHMENT_STORE_OP_NONE for read-only depth/stencil
@@ -304,6 +306,7 @@ typedef struct {
     uint8_t kind;          // 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil
     uint8_t srgb;          // stored as UNORM, cleared with an sRGB-encoded colour
     uint8_t bpb, bw, bh;
+    uint8_t bc_dec, bc_guest_bpb; // nonzero when a no-native-BC device uses the CPU decoder; bpb/bw/bh then describe the replacement image
 } vka_fmt;
 int vka_fmt_of(int nvn_format, vka_fmt *f);         // 0 = no Vulkan format (logged once per format)
 // An image's memory (vka_imgmem.c): space in a shared block (blk, at off, units of 256 bytes) or a dedicated allocation (blk NULL, off 0); size = its memory requirements' size

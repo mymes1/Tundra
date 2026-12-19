@@ -13,8 +13,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -25,10 +27,10 @@ import java.util.regex.Pattern;
  * is streamed through the hash, not kept) and keeps the package records; a package's tree (exefs/main, main.npdm, whether romfs/ has files) is then read from the
  * TOC by position. Files are read whole or by their first bytes, raw or zstd (Zstd); a whole read is checked against the file's SHA-256.
  * <p>
- * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]}, split at the last ".nup:", with the selector {@code base}, {@code update/<version>}
+ * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]} (also {@code .nsp} and {@code .xci}), split at the last container separator, with the selector {@code base}, {@code update/<version>}
  * or {@code addon/<16 hex digits>}. {@link #parse} reads one, {@link #spec} writes one. No Android classes: the JVM test runs it on the Mac.
  * <p>
- * Reading goes through a {@link Source}: a plain file, or, for a .nup the user picked with the system file picker (no path the app may open without All files
+ * Reading goes through a {@link Source}: a plain file, or, for a container the user picked with the system file picker (no path the app may open without All files
  * access: PickedNup), a descriptor from the {@link #opener} the app installs. Such a file has a stand-in path in app storage that names it wherever a path
  * names a game; nothing exists at that path.
  */
@@ -38,11 +40,13 @@ final class Nup {
     static final String EXT = ".nup";
     /** A plaintext NSP (NSP Box) is read as a NUP file too: {@link Nsp} makes its TOC, its files are extents of it */
     static final String EXT_NSP = ".nsp";
+    /** A plaintext XCI game-card image is read as a NUP file too: {@link Xci} walks its HFS0 partitions and {@link Nsp} makes its TOC */
+    static final String EXT_XCI = ".xci";
 
-    /** The container extension a file name ends with (".nup" or ".nsp", lower case, with something before it), else null */
+    /** The container extension a file name ends with (".nup", ".nsp" or ".xci", lower case, with something before it), else null */
     static String extOf(String name) {
         if (name == null) return null;
-        for (String e : new String[] {EXT, EXT_NSP}) if (name.endsWith(e) && name.length() > e.length()) return e;
+        for (String e : new String[] {EXT, EXT_NSP, EXT_XCI}) if (name.endsWith(e) && name.length() > e.length()) return e;
         return null;
     }
 
@@ -123,7 +127,7 @@ final class Nup {
         }
     }
 
-    /** Opens the .nup files that are not plain files (PickedNup: a document picked with the system file picker) */
+    /** Opens container files that are not plain files (PickedNup: a document picked with the system file picker) */
     interface Opener {
         /** Whether f is one of its stand-in paths (then {@link #open} answers for it; nothing exists at f itself) */
         boolean owns(File f);
@@ -132,16 +136,20 @@ final class Nup {
         Source open(File f) throws IOException;
     }
 
+    /** Extra container paths explicitly attached to a selected base, e.g. an update chosen in the follow-up picker. */
+    interface CompanionProvider { List<File> companions(File game); }
+
     /** Set once per process by the app (NxApp); null on the JVM unless a test sets one */
     static volatile Opener opener;
+    static volatile CompanionProvider companionProvider;
 
-    /** Whether f is a picked .nup (read through the opener, not by its path) */
+    /** Whether f is a picked container (read through the opener, not by its path) */
     static boolean picked(File f) {
         Opener o = opener;
         return f != null && o != null && o.owns(f);
     }
 
-    /** f's source: the opener's for a picked .nup, else the file's */
+    /** f's source: the opener's for a picked container, else the file's */
     static Source source(File f) throws IOException {
         Opener o = opener;
         if (o != null && o.owns(f)) return o.open(f);
@@ -161,7 +169,9 @@ final class Nup {
     final long fileSize, tocOffset, tocSize, blobOffset, dirCount, fileCount, poolOff, poolSize;
     final List<Pkg> packages;
     private final long offDir, offFile, offKids;
-    private byte[] synth;   // an NSP's TOC (Nsp.build); null for a .nup, whose TOC is read from the file
+    private byte[] synth;   // an NSP/XCI's synthetic TOC; null for a .nup, whose TOC is read from the file
+    private List<Nsp.FilePlan> synthFiles;   // the physical/decrypting view for each synthetic file record
+    Nsp.BaseSpec baseSpec;  // the standalone Program RomFS this container can lend to a later BKTR update
 
     private Nup(File file, String identity, long fileSize, long tocOffset, long tocSize, long blobOffset, long dirCount, long fileCount, long poolOff, long poolSize,
                 List<Pkg> packages) {
@@ -181,10 +191,10 @@ final class Nup {
         offKids = offFile + 0x50 * fileCount;
     }
 
-    /** Whether a path is a .nup file by its name (ends with ".nup", lower case, as the host's and the tools' split at ".nup:" needs) */
+    /** Whether a path is a supported container by its name (ends with a lower-case .nup, .nsp or .xci) */
     static boolean isNup(File f) { return f != null && extOf(f.getName()) != null && !f.isDirectory(); }
 
-    /** A .nup named with another case of the extension: the tools and the host would not take it */
+    /** A supported container named with another case of its extension: the tools and the host would not take it */
     static boolean wrongCase(File f) { return f != null && extOf(f.getName()) == null && extOf(f.getName().toLowerCase(Locale.ROOT)) != null && f.isFile(); }
 
     // ---- Naming ----
@@ -200,15 +210,17 @@ final class Nup {
         @Override public String toString() { return selector == null ? path : path + ":" + selector + (sub.isEmpty() ? "" : "/" + sub); }
     }
 
-    /** null when the name has no ".nup:" and does not end with ".nup"; IllegalArgumentException for a bad selector */
+    /** null when the name has no package separator and does not end with a supported container extension; IllegalArgumentException for a bad selector */
     static Ref parse(String spec) {
         if (spec == null) return null;
-        int k = Math.max(spec.lastIndexOf(EXT + ":"), spec.lastIndexOf(EXT_NSP + ":"));   // both are 4 characters
+        int k = -1;
+        for (String e : new String[] {EXT, EXT_NSP, EXT_XCI}) k = Math.max(k, spec.lastIndexOf(e + ":"));
         if (k < 0) return extOf(spec) != null ? new Ref(spec, null, "") : null;
+        // All three supported extensions are four characters, which keeps a path's byte-for-byte spelling intact.
         String path = spec.substring(0, k + EXT.length()), rest = spec.substring(k + EXT.length() + 1);
         if (rest.isEmpty()) return new Ref(path, null, "");
         Matcher m = SEL.matcher(rest);
-        if (!m.matches()) throw new IllegalArgumentException("not a package of a .nup: \"" + rest + "\" (base, update/<version> or addon/<16 hex digits>)");
+        if (!m.matches()) throw new IllegalArgumentException("not a package of a container: \"" + rest + "\" (base, update/<version> or addon/<16 hex digits>)");
         String sel = m.group(1);
         if (sel.startsWith("addon/")) sel = sel.toLowerCase(Locale.ROOT);
         if (sel.startsWith("update/")) sel = "update/" + Long.parseLong(sel.substring(7));   // no leading zeros
@@ -228,45 +240,114 @@ final class Nup {
     // ---- Opening ----
 
     private static final Map<String, Nup> cache = new LinkedHashMap<>(16, 0.75f, true);   // least recently used first: an NSP's companions are opened beside it
+    private static final Map<String, Nup> resolvedBases = new LinkedHashMap<>();
 
     /** The .nup checked (superblock, TOC SHA-256); cached by path (or picked document), size and time, so a card's checks do not hash the TOC again */
     static Nup open(File f) throws IOException {
+        Nup base;
+        synchronized (resolvedBases) { base = resolvedBases.get(f.getAbsoluteFile().getPath()); }
+        try {
+            return open(f, base);
+        } catch (Nsp.Refused e) {
+            // An update picked on its own is still usable when its matching base
+            // package is beside it. Try sibling bases only after the normal
+            // no-base parse has identified this as a base-required package; a
+            // malformed or unsupported NCA must keep its original refusal.
+            if (base != null || !Nsp.BASE_REQUIRED.equals(e.plain)) throw e;
+            Nup sibling = siblingBase(f);
+            if (sibling == null) throw e;
+            return open(f, sibling);
+        }
+    }
+
+    /** Finds a sibling base that can actually satisfy this update's BKTR view. */
+    private static Nup siblingBase(File update) {
+        File parent = update == null ? null : update.getAbsoluteFile().getParentFile();
+        File[] files = parent == null ? null : parent.listFiles(f -> f.isFile() && !f.getAbsoluteFile().equals(update.getAbsoluteFile())
+                && extOf(f.getName()) != null && !f.getName().startsWith("."));
+        if (files == null) return null;
+        Arrays.sort(files);
+        for (File candidate : files) {
+            try {
+                // Probe candidates through the two-argument overload so a
+                // patch sibling cannot recursively start its own sibling scan.
+                // Only the outer selected update gets the automatic fallback.
+                Nup base = open(candidate, null);
+                if (base.baseSpec == null || base.base() == null) continue;
+                try { return open(update, base); }
+                catch (Nsp.Refused ignored) { /* different title or not a matching base */ }
+                catch (IOException ignored) { /* candidate is not a usable base */ }
+            } catch (IOException | RuntimeException ignored) {
+                // A sibling of another game, DLC, or an unreadable file.
+            }
+        }
+        return null;
+    }
+
+    /** Opens an application-patch NSP against the already opened matching base container. */
+    static Nup open(File f, Nup base) throws IOException {
         Nup n;
         String key;
         try (Source src = source(f)) {
-            key = f.getAbsolutePath() + "|" + src.key;
+            key = f.getAbsolutePath() + "|" + src.key + "|keys=" + SwitchKeys.generation()
+                    + (base == null ? "|base=none" : "|base=" + base.identity);
             synchronized (cache) {
                 n = cache.get(key);
-                if (n != null) return n;
+                if (n != null) {
+                    if (base != null) synchronized (resolvedBases) { resolvedBases.put(f.getAbsoluteFile().getPath(), base); }
+                    return n;
+                }
             }
-            n = read(f, src, true);
+            n = read(f, src, true, base);
         }
         synchronized (cache) {
             cache.put(key, n);
             while (cache.size() > 8) cache.remove(cache.keySet().iterator().next());
         }
+        if (base != null) synchronized (resolvedBases) {
+            resolvedBases.put(f.getAbsoluteFile().getPath(), base);
+            while (resolvedBases.size() > 16) resolvedBases.remove(resolvedBases.keySet().iterator().next());
+        }
         return n;
     }
 
     /** Only the superblock and the package records, TOC not hashed: quick, for the UI's "is it a dump" (never for what is read from it) */
-    static Nup peek(File f) throws IOException {
-        if (f.getName().endsWith(EXT_NSP)) return open(f);   // an NSP's TOC is made from it: kept, as open keeps it
+    static Nup peek(File f) throws IOException { return peek(f, null); }
+
+    static Nup peek(File f, Nup base) throws IOException {
+        if (f.getName().endsWith(EXT_NSP) || f.getName().endsWith(EXT_XCI)) return open(f, base);   // NSP/XCI TOCs are synthesized from the container and kept
         try (Source src = source(f)) {
-            return read(f, src, false);
+            return read(f, src, false, base);
         }
     }
 
-    private static Nup read(File f, Source r, boolean verify) throws IOException {
+    private static Nup read(File f, Source r, boolean verify, Nup base) throws IOException {
         {
             long len = r.size;
             boolean nsp = f.getName().endsWith(EXT_NSP);
-            if (len < 0x80) throw nsp ? new Nsp.Refused(Nsp.NOT_NSP, f.getName() + " is too short for an NSP") : new IOException(f.getName() + " is too short for a .nup");
+            boolean xci = f.getName().endsWith(EXT_XCI);
+            if (len < 0x80) {
+                if (nsp) throw new Nsp.Refused(Nsp.NOT_NSP, f.getName() + " is too short for an NSP");
+                if (xci) throw new Xci.Refused(Xci.NOT_XCI, f.getName() + " is too short for an XCI");
+                throw new IOException(f.getName() + " is too short for a .nup");
+            }
             byte[] sb = new byte[0x80];
             r.read(0, sb, 0, sb.length);
-            if (sb[0] == 'P' && sb[1] == 'F' && sb[2] == 'S' && sb[3] == '0') {   // a plaintext NSP (Nsp): its TOC is made from it and kept in memory
-                Nsp.Built bt = Nsp.build(r, f.getName());
-                Nup n = new Nup(f, r.key, len, 0, bt.toc.length, 0, bt.dirs, bt.files, bt.poolOff, bt.poolSize, bt.packages);
+            if (xci) {
+                // XCI's HEAD magic is at 0x100, outside this quick prefix. Xci.build reads and validates the complete game-card header.
+                Nsp.Built bt = Xci.build(r, f.getName(), SwitchKeys.current());
+                Nup n = new Nup(f, r.key, len, 0, bt.toc.length, 0, bt.dirs, bt.fileCount, bt.poolOff, bt.poolSize, bt.packages);
                 n.synth = bt.toc;
+                n.synthFiles = bt.files;
+                if (bt.baseData != null) n.baseSpec = new Nsp.BaseSpec(n, bt.baseData);
+                return n;
+            }
+            if (sb[0] == 'P' && sb[1] == 'F' && sb[2] == 'S' && sb[3] == '0') {   // a plaintext NSP (Nsp): its TOC is made from it and kept in memory
+                Nsp.Built bt = Nsp.build(r, f.getName(), SwitchKeys.current(), base);
+                Nup n = new Nup(f, r.key, len, 0, bt.toc.length, 0, bt.dirs, bt.fileCount, bt.poolOff, bt.poolSize, bt.packages);
+                n.synth = bt.toc;
+                n.synthFiles = bt.files;
+                if (bt.baseData != null) n.baseSpec = new Nsp.BaseSpec(n, bt.baseData);
                 return n;
             }
             if (sb[0] != 'N' || sb[1] != 'U' || sb[2] != 'P')
@@ -329,8 +410,10 @@ final class Nup {
 
     /**
      * The other NSPs in an NSP game's folder that are of the same game (NSP Box writes each version of a game and each DLC as an NSP of its own), found by what they
-     * hold, whatever they are called: a game snapshot with the same program ID, a DLC whose title ID is the game's plus 0x1000 plus an index of 1 to 2000. Sorted by
-     * path. Empty for a .nup (it holds its own updates and add-ons), for an NSP that is a DLC itself, and for one that cannot be read; a sibling that cannot be read is
+     * hold, whatever they are called: a game snapshot with the same program ID, a DLC whose title ID is the game's plus 0x1000 plus an index of 1 to 2000. Explicitly
+     * attached containers (the launcher records an update selected after its base picker) are included even when they are not beside the base. When the picked file is
+     * an update-only NSP, a matching base package in a complete sibling container is included too, so picking the update works like picking the base. Sorted by path.
+     * Empty for a .nup (it holds its own updates and add-ons), for an NSP that is a DLC itself, and for one that cannot be read; a sibling that cannot be read is
      * left out
      */
     static List<Nup> companions(File game) {
@@ -338,31 +421,59 @@ final class Nup {
         if (game == null || extOf(game.getName()) == null) return out;   // a game finds the NUP files and NSPs beside it (an update, DLC)
         File parent = game.getAbsoluteFile().getParentFile();
         File[] l = parent == null ? null : parent.listFiles(f -> f.isFile() && extOf(f.getName()) != null && !f.getName().startsWith("."));
-        if (l == null) return out;
+        List<File> candidates = new ArrayList<>();
+        Set<String> candidatePaths = new HashSet<>();
+        Set<String> explicitPaths = new HashSet<>();
+        if (l != null) for (File f : l) if (candidatePaths.add(f.getAbsoluteFile().getPath())) candidates.add(f);
+        CompanionProvider provider = companionProvider;
+        if (provider != null) {
+            try {
+                List<File> extra = provider.companions(game);
+                if (extra != null) for (File f : extra) {
+                    if (f == null || extOf(f.getName()) == null) continue;
+                    String path = f.getAbsoluteFile().getPath();
+                    explicitPaths.add(path);
+                    if (candidatePaths.add(path)) candidates.add(f);
+                }
+            } catch (RuntimeException ignored) { /* a stale explicit link must not hide normal sibling discovery */ }
+        }
+        if (candidates.isEmpty()) return out;
         long app;
         boolean full;   // the game has a base package: the updates of a .nup beside it are versions of it (else they are games of their own)
+        Nup me;
         try {
-            Nup me = open(game);
+            me = open(game);
             if (me.base() == null && me.newest() == null) return out;
             full = me.base() != null;
             app = Long.parseUnsignedLong(me.programId(), 16);
         } catch (IOException | RuntimeException e) {
             return out;
         }
-        Arrays.sort(l);
-        for (File f : l) {
+        Collections.sort(candidates);
+        for (File f : candidates) {
             if (f.getAbsoluteFile().equals(game.getAbsoluteFile())) continue;
             try {
-                Nup n = peek(f);   // the package records only: a .nup beside the game that is not of it is not hashed
-                boolean nupFile = f.getName().endsWith(EXT);
-                if (nupFile && n.base() != null) continue;   // a .nup with a base package is a game of its own, not a part of this one
+                Nup n;
+                try {
+                    n = peek(f);   // ordinary snapshots and DLCs do not need a base
+                } catch (Nsp.Refused e) {
+                    if (!Nsp.BASE_REQUIRED.equals(e.plain) || me.baseSpec == null) throw e;
+                    n = peek(f, me);   // a retail patch is opened only over this selected matching base
+                }
+                boolean explicit = explicitPaths.contains(f.getAbsoluteFile().getPath());
+                boolean completeContainer = f.getName().endsWith(EXT) || f.getName().endsWith(EXT_XCI);
+                Pkg siblingBase = n.base();
+                boolean sameBase = siblingBase != null && siblingBase.titleId == app;
+                if (!explicit && completeContainer && siblingBase != null && !(sameBase && !full))
+                    continue;   // an explicitly selected update wins over the normal complete-container sibling filter
                 boolean mine = false;
                 for (Pkg p : n.packages) {
                     long idx = p.titleId - app - 0x1000;
                     if (p.kind == ADDON && idx > 0 && idx <= 2000) mine = true;
-                    else if ((p.kind == BASE || p.kind == UPDATE) && p.titleId == app && (full || !nupFile)) mine = true;
+                    else if ((p.kind == BASE || p.kind == UPDATE) && p.titleId == app
+                            && (full || !completeContainer || p.kind == BASE && sameBase)) mine = true;
                 }
-                if (mine) out.add(open(f));
+                if (mine) out.add(n);
             } catch (IOException | RuntimeException e) {
                 // not a NUP file of this game
             }
@@ -406,6 +517,12 @@ final class Nup {
         Pkg best = null;
         for (Pkg p : packages) if (p.kind == UPDATE && (best == null || p.version > best.version)) best = p;
         return best != null ? best : base();
+    }
+
+    /** Whether update is a complete update package for base, by each container's program identity. */
+    static boolean matchesUpdate(Nup base, Nup update) throws IOException {
+        return base != null && update != null && base.base() != null && !update.of(UPDATE).isEmpty()
+                && base.programId().equalsIgnoreCase(update.programId());
     }
 
     /** The package a name's selector picks (null selector: newest) */
@@ -492,13 +609,229 @@ final class Nup {
         return at;
     }
 
-    /** A file's bytes: max &lt; 0 all of them (checked against its SHA-256), else at least its first max bytes (fewer when it is shorter) */
+    /** True when at least one file in this synthetic NSP/XCI needs on-device decryption before the native host can mount it. */
+    boolean encryptedContainer() {
+        if (synth == null || synthFiles == null) return false;
+        for (Nsp.FilePlan p : synthFiles) if (p.encrypted()) return true;
+        return false;
+    }
+
+    /** A stable digest of one package's paths and file contents, used only to arbitrate duplicate packages from different containers. */
+    private byte[] packageFingerprint(Pkg p) throws IOException {
+        List<FingerprintFile> files = new ArrayList<>();
+        collectFingerprint(dir(p.rootDir), "", files);
+        Collections.sort(files, (a, b) -> a.path.compareTo(b.path));
+        MessageDigest all = sha256();
+        for (FingerprintFile f : files) {
+            byte[] path = f.path.getBytes(StandardCharsets.UTF_8);
+            all.update(path);
+            all.update((byte) 0);
+            for (int i = 0; i < 8; i++) all.update((byte) (f.node.size >>> (8 * i)));
+            MessageDigest content = sha256();
+            hashTo(f.node, content);
+            all.update(content.digest());
+        }
+        return all.digest();
+    }
+
+    private static final class FingerprintFile {
+        final String path; final Node node;
+        FingerprintFile(String path, Node node) { this.path = path; this.node = node; }
+    }
+
+    private void collectFingerprint(Node at, String path, List<FingerprintFile> out) throws IOException {
+        for (Node child : children(at)) {
+            String next = path.isEmpty() ? child.name : path + "/" + child.name;
+            if (child.dir) collectFingerprint(child, next, out);
+            else out.add(new FingerprintFile(next, child));
+        }
+    }
+
+    private static boolean samePackage(Nup first, Pkg firstPackage, Nup second, Pkg secondPackage) throws IOException {
+        return Arrays.equals(first.packageFingerprint(firstPackage), second.packageFingerprint(secondPackage));
+    }
+
+    /**
+     * Materialises one package's complete synthetic tree into a private folder.
+     * The Java plan decrypts random extents; the Python packer and the native
+     * host cannot consume that Java view, so preparation uses this disposable
+     * bridge. The source container is never modified.
+     */
+    void materializePackage(Pkg p, File destination) throws IOException {
+        Node root = dir(p.rootDir);
+        if (root == null || !root.dir) throw new IOException(file.getName() + ": " + p.selector() + " has no package root");
+        if (destination.exists() ? !destination.isDirectory() : !destination.mkdirs()) throw new IOException("cannot create decrypted package " + destination);
+        materializeChildren(root, destination);
+    }
+
+    /** Materialises only a package's RomFS for the native game's mount. */
+    void materializeRomfs(Pkg p, File destination) throws IOException {
+        Node root = dir(p.romfsDir);
+        if (root == null || !root.dir) throw new IOException(file.getName() + ": " + p.selector() + " has no RomFS");
+        if (destination.exists() ? !destination.isDirectory() : !destination.mkdirs()) throw new IOException("cannot create decrypted RomFS " + destination);
+        materializeChildren(root, destination);
+    }
+
+    private static void safeName(String name) throws IOException {
+        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0)
+            throw new IOException("unsafe package path component " + name);
+    }
+
+    private void materializeChildren(Node dir, File destination) throws IOException {
+        for (Node n : children(dir)) {
+            safeName(n.name);
+            File out = new File(destination, n.name);
+            if (n.dir) {
+                if (!out.isDirectory() && !out.mkdirs()) throw new IOException("cannot create decrypted directory " + out);
+                materializeChildren(n, out);
+            } else {
+                if (n.size < 0) throw new IOException(n.name + " has a negative size");
+                materializeFile(n, out);
+            }
+        }
+    }
+
+    /** Copies one file while checking a normal NUP's content hash; synthetic NSP/XCI files have no NUP hash. */
+    private void materializeFile(Node n, File out) throws IOException {
+        MessageDigest digest = synth == null ? sha256() : null;
+        final long[] written = {0};
+        try (java.io.FileOutputStream w = new java.io.FileOutputStream(out); Source r = source(file)) {
+            Nsp.FilePlan plan = null;
+            if (synth != null) {
+                if (n.index < 0 || n.index >= synthFiles.size()) throw new IOException(file.getName() + ": synthetic file plan is missing");
+                plan = synthFiles.get((int) n.index);
+            }
+            byte[] buf = new byte[1 << 20];
+            if (synth != null) {
+                for (long at = 0; at < n.size; at += buf.length) {
+                    int k = (int) Math.min(buf.length, n.size - at);
+                    plan.read(r, at, buf, 0, k);
+                    w.write(buf, 0, k);
+                    written[0] += k;
+                }
+            } else if (n.codec == 0) {
+                if (n.extentSize != n.size) throw new IOException(n.name + ": a raw extent of another size than the file");
+                for (long at = 0; at < n.size; at += buf.length) {
+                    int k = (int) Math.min(buf.length, n.size - at);
+                    r.read(n.extentOffset + at, buf, 0, k);
+                    w.write(buf, 0, k);
+                    digest.update(buf, 0, k);
+                    written[0] += k;
+                }
+            } else {
+                if (n.extentSize > Integer.MAX_VALUE - 16) throw new IOException(n.name + " is too large to materialise");
+                byte[] z = new byte[(int) n.extentSize];
+                r.read(n.extentOffset, z, 0, z.length);
+                final MessageDigest outDigest = digest;
+                Zstd.Sink sink = (b, off, len) -> {
+                    w.write(b, off, len);
+                    outDigest.update(b, off, len);
+                    written[0] += len;
+                };
+                try {
+                    Zstd.decodeTo(z, 0, z.length, STREAM_WINDOW, sink);
+                } catch (IOException e) {
+                    if (written[0] != 0 || e.getMessage() == null || !e.getMessage().contains(Zstd.WINDOW_TOO_LARGE)) throw e;
+                    byte[] plain = Zstd.decode(z, 0, z.length, -1);
+                    w.write(plain);
+                    digest.update(plain);
+                    written[0] = plain.length;
+                }
+            }
+            if (written[0] != n.size) throw new IOException(n.name + ": materialised " + written[0] + " bytes, the TOC says " + n.size);
+            if (digest != null && !Arrays.equals(digest.digest(), n.sha256)) throw new IOException(file.getName() + ": " + n.name + " does not match its SHA-256: the file is damaged");
+            w.getFD().sync();
+        }
+    }
+
+    /**
+     * Returns dump when it is already a folder or a readable, entirely
+     * plaintext container tree. If the selected container or one of its
+     * companions is encrypted, writes a complete folder-shaped, atomically
+     * renamed bridge containing the base, updates and add-ons found in the
+     * group. Companions include files explicitly attached by the launcher after
+     * its base-then-update picker as well as content-matched siblings. A marker
+     * makes repeated shader/pack steps reuse the same key material and source snapshot.
+     */
+    static File materializeForTools(File dump, File destination) throws IOException {
+        if (!isNup(dump)) return dump;
+        Nup first = open(dump);
+        List<Nup> all = new ArrayList<>();
+        all.add(first);
+        for (Nup n : companions(dump)) {
+            boolean seen = false;
+            for (Nup x : all) if (x.file.getAbsoluteFile().equals(n.file.getAbsoluteFile())) { seen = true; break; }
+            if (!seen) all.add(n);
+        }
+        boolean encrypted = false;
+        for (Nup n : all) if (n.encryptedContainer()) { encrypted = true; break; }
+        if (!encrypted) return dump;
+        StringBuilder stamp = new StringBuilder("nsp-tools-tree-1\nkeys=").append(SwitchKeys.fingerprint(SwitchKeys.current())).append('\n');
+        for (Nup n : all) stamp.append(n.file.getAbsolutePath()).append('\t').append(n.identity).append('\n');
+        File marker = new File(destination, ".complete");
+        if (marker.isFile()) {
+            try {
+                String old = new String(java.nio.file.Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8);
+                if (old.equals(stamp.toString())) return destination;
+            } catch (IOException ignored) { /* rebuild below */ }
+        }
+        File partial = new File(destination.getPath() + ".partial");
+        deleteTree(destination); deleteTree(partial);
+        if (!partial.mkdirs()) throw new IOException("cannot create decrypted source " + partial);
+        Map<String, InstalledPackage> installed = new LinkedHashMap<>();
+        for (Nup n : all) {
+            for (Pkg p : n.packages) {
+                File out;
+                if (p.kind == BASE) out = new File(partial, "base");
+                else if (p.kind == UPDATE) out = new File(partial, "updates/" + p.version);
+                else if (p.kind == ADDON) out = new File(partial, "dlc/" + String.format(Locale.ROOT, "%016X", p.titleId) + "/" + p.version);
+                else continue;
+                String packageKey = p.kind + ":" + Long.toUnsignedString(p.titleId) + ":" + p.version;
+                InstalledPackage previous = installed.get(packageKey);
+                if (previous != null) {
+                    if (previous.source == n) throw new IOException(n.file.getName() + ": two package records map to " + out);
+                    if (!samePackage(previous.source, previous.packageRecord, n, p))
+                        throw new IOException("conflicting container packages map to " + out + ": " + previous.source.file.getName() + " and " + n.file.getName());
+                    continue;   // the picked XCI and a sibling NSP can expose the same bytes; keep the picked source first
+                }
+                if (out.exists()) throw new IOException("two different container packages map to " + out);
+                installed.put(packageKey, new InstalledPackage(n, p));
+                n.materializePackage(p, out);
+            }
+        }
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(partial, ".complete"))) {
+            out.write(stamp.toString().getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        if (!partial.renameTo(destination)) throw new IOException("cannot install decrypted source " + destination);
+        return destination;
+    }
+
+    private static final class InstalledPackage {
+        final Nup source; final Pkg packageRecord;
+        InstalledPackage(Nup source, Pkg packageRecord) { this.source = source; this.packageRecord = packageRecord; }
+    }
+
+    private static void deleteTree(File f) {
+        File[] l = f.listFiles();
+        if (l != null) for (File x : l) deleteTree(x);
+        if (f.exists() && !f.delete()) throw new IllegalStateException("cannot remove " + f);
+    }
+
+    /** A file's bytes: max &lt; 0 all of them (checked against its SHA-256), else at least its first max bytes */
     byte[] read(Node f, long max) throws IOException {
         if (f.dir) throw new IOException(f.name + " is a directory");
         if (f.size == 0) return new byte[0];
         if (f.extentSize > Integer.MAX_VALUE - 16 || (max < 0 && f.size > Integer.MAX_VALUE - 16)) throw new IOException(f.name + " is too large to read into memory");
         byte[] out;
         try (Source r = source(file)) {
+            if (synth != null) {
+                if (f.index < 0 || f.index >= synthFiles.size()) throw new IOException(file.getName() + ": synthetic file plan is missing");
+                int n = (int) (max < 0 ? f.size : Math.min(f.size, max));
+                out = new byte[n];
+                synthFiles.get((int) f.index).read(r, 0, out, 0, n);
+                return out;
+            }
             if (f.codec == 0) {
                 if (f.extentSize != f.size) throw new IOException(f.name + ": a raw extent of another size than the file");
                 int n = (int) (max < 0 ? f.size : Math.min(f.size, max));
@@ -547,7 +880,15 @@ final class Nup {
         long[] n = {0};
         Zstd.Sink sink = (b, off, len) -> { own.update(b, off, len); h.update(b, off, len); n[0] += len; };
         try (Source r = source(file)) {
-            if (f.codec == 0) {
+            if (synth != null) {
+                if (f.index < 0 || f.index >= synthFiles.size()) throw new IOException(file.getName() + ": synthetic file plan is missing");
+                byte[] buf = new byte[1 << 20];
+                for (long at = 0; at < f.size; at += buf.length) {
+                    int k = (int) Math.min(buf.length, f.size - at);
+                    synthFiles.get((int) f.index).read(r, at, buf, 0, k);
+                    sink.accept(buf, 0, k);
+                }
+            } else if (f.codec == 0) {
                 if (f.extentSize != f.size) throw new IOException(f.name + ": a raw extent of another size than the file");
                 byte[] buf = new byte[1 << 20];
                 for (long at = 0; at < f.size; at += buf.length) {

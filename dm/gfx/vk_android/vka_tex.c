@@ -31,6 +31,7 @@
 #include "vka_texown.h"
 #include "vka_texcontent.h"
 #include "vka_wbfollow.h"
+#include "vka_bc.h"
 #include "../nvn/nvn_tex.h"
 #include "../../host/plat/plat.h"
 
@@ -133,17 +134,43 @@ int vka_fmt_of(int nf, vka_fmt *o) {
 }
 static int fmt_of_slow(int nf, vka_fmt *o) {
     fmt_ent e = fmt_ent_of(nf); int bw, bh, bpb = nvn_fmt_bpb(nf, &bw, &bh);
+    vka_bc_info bc = {0}; int bc_dec = 0;
+    const char *bc_env = getenv("DM_VK_BC_FALLBACK");
+    if (vka_bc_info_of(nf, &bc) && !V.texture_bc && !(bc_env && !strcmp(bc_env, "0"))) {
+        // The decoded image keeps the guest format in vka_img.d, but its Vulkan
+        // image is an ordinary sampled format. Keep sRGB as the view twin, just
+        // as the native NVN sRGB mappings do.
+        switch (bc.kind) {
+        case VKA_BC1_RGB: case VKA_BC1_RGBA: case VKA_BC2: case VKA_BC3: case VKA_BC7:
+            e.vk = VK_FORMAT_R8G8B8A8_UNORM; e.kind = 0; break;
+        case VKA_BC4: e.vk = VK_FORMAT_R8_UNORM; e.kind = 0; break;
+        case VKA_BC4S: e.vk = VK_FORMAT_R8_SNORM; e.kind = 0; break;
+        case VKA_BC5: e.vk = VK_FORMAT_R8G8_UNORM; e.kind = 0; break;
+        case VKA_BC5S: e.vk = VK_FORMAT_R8G8_SNORM; e.kind = 0; break;
+        case VKA_BC6: case VKA_BC6S: e.vk = VK_FORMAT_R16G16B16A16_SFLOAT; e.kind = 0; break;
+        default: e.vk = VK_FORMAT_UNDEFINED; break;
+        }
+        bpb = bc.output_bpp; bw = bh = 1; bc_dec = bc.kind;
+        static _Atomic uint64_t logged;
+        unsigned bit = (unsigned)nf & 63;
+        if (!(atomic_fetch_or_explicit(&logged, 1ull << bit, memory_order_relaxed) >> bit & 1))
+            VLOG("NVN BC format %#x: textureCompressionBC is unavailable; CPU decoder uses VkFormat %d (%u bytes/texel)", nf, e.vk, bc.output_bpp);
+    }
     if (e.vk == VK_FORMAT_D24_UNORM_S8_UINT && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT_S8_UINT;
     if (e.vk == VK_FORMAT_UNDEFINED || !bpb || !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
         static uint64_t logged[4]; unsigned b = (unsigned)nf & 255;
         if (!(__atomic_fetch_or(&logged[b >> 6], 1ull << (b & 63), __ATOMIC_RELAXED) >> (b & 63) & 1)) VRED("NVN format %#x has no Vulkan format on this device (VkFormat %d)", nf, e.vk);
         return 0;
     }
-    *o = (vka_fmt){e.vk, e.srgb ? srgb_twin(e.vk) : e.vk, e.kind, e.srgb, (uint8_t)bpb, (uint8_t)bw, (uint8_t)bh};
+    *o = (vka_fmt){e.vk, e.srgb ? srgb_twin(e.vk) : e.vk, e.kind, e.srgb, (uint8_t)bpb, (uint8_t)bw, (uint8_t)bh, (uint8_t)bc_dec, bc_dec ? bc.guest_bpb : 0};
     return 1;
 }
 static VkImageAspectFlags aspect_of(int kind) { return kind == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT : kind == 4 ? VK_IMAGE_ASPECT_STENCIL_BIT : kind == 5 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 static int compressed(const vka_fmt *f) { return f->bw > 1 || f->bh > 1; }
+// A CPU-decoded BC image is uncompressed in Vulkan, but remains compressed in
+// guest storage. Keep that identity separate from ordinary uncompressed images
+// and from the native BC alias paths.
+static int guest_compressed(const vka_fmt *f) { return f->bc_dec || compressed(f); }
 
 uint64_t vka_n_bar;   // full barriers recorded (vka_exec.c replay statistics)
 // DM_VK_XP_TS=mask (experiment, live): a bottom-of-pipe timestamp (Turnip: a wait for idle) at chosen sites, to find which one the Turnip LRZ hang needs
@@ -379,15 +406,18 @@ static int vl_learn(VkFormat a, VkFormat b, uint32_t w, uint32_t h);
 static pthread_mutex_t g_vlmu;
 static int same_shape(const vka_img *a, const tex_t *t, const vka_fmt *f, int learn) {   // learn = 0: a diagnostic's question (vka_cap_shared), nothing learned or logged
     if (a->mem != t->mem || a->d.target != t->d.target || a->d.width != t->d.width || a->d.height != t->d.height || a->d.depth != t->d.depth || a->d.levels != t->d.levels || a->d.samples != t->d.samples) return 0;
+    if (a->f.bc_dec != f->bc_dec) return 0; // decoded BC bytes are not ordinary uncompressed guest texels
     const uint32_t lf = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_SPARSE;
     if ((a->d.flags & lf) != (t->d.flags & lf) || a->d.pkg_layout != t->d.pkg_layout || ((a->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && a->d.stride != t->d.stride)) return 0;
     if (a->f.vk == f->vk) return 1;
-    if (!(a->f.kind <= 2 && f->kind <= 2 && a->f.bpb == f->bpb && !compressed(&a->f) && !compressed(f))) return 0;
+    if (!(a->f.kind <= 2 && f->kind <= 2 && a->f.bpb == f->bpb && !guest_compressed(&a->f) && !guest_compressed(f))) return 0;
     int lv = img_lists(a, f->vk), lw = img_lists(a, f->view);
     if (lv && lw) return 1;
     if (!learn) return 0;
     pthread_mutex_lock(&g_vlmu);   // (under g_tmu: the order vka_view takes them in)
-    int learned = (!lv && vl_learn(a->f.vk, f->vk, a->w, a->h)) | (!lw && f->view != f->vk && vl_learn(a->f.vk, f->view, a->w, a->h));
+    int learned = 0;
+    if (!lv && vl_learn(a->f.vk, f->vk, a->w, a->h)) learned = 1;
+    if (!lw && f->view != f->vk && vl_learn(a->f.vk, f->view, a->w, a->h)) learned = 1;
     pthread_mutex_unlock(&g_vlmu);
     static struct { VkFormat a, b; } seen[16]; static int ns; int k = 0;   // (under g_tmu)
     while (k < ns && !(seen[k].a == a->f.vk && seen[k].b == f->vk)) k++;
@@ -511,8 +541,8 @@ static int sparse_sampled(const tex_t *t, const vka_fmt *f) {   // a sparse pool
     // Block-compressed formats cannot be native render targets or storage images (bc_src alias init sets gpu_owned=1, vmin=0 separately);
     // engines like Ubisoft Anvil set COMPRESSIBLE/IMAGE on streamed sparse BC textures.
     unsigned disallow = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
-                        (compressed(f) ? 0u : (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE));
-    return t->mem && t->pool && pool_sparse(t->pool) && d->samples <= 1 && f->kind < 3 && d->target != NVN_TEXTURE_TARGET_BUFFER
+                        (guest_compressed(f) ? 0u : (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE));
+    return !f->bc_dec && t->mem && t->pool && pool_sparse(t->pool) && d->samples <= 1 && f->kind < 3 && d->target != NVN_TEXTURE_TARGET_BUFFER
         && !(d->flags & disallow);
 }
 // A sparse pool's SPARSE texture whose content is the GPU's (a render target or shader image: COMPRESSIBLE or IMAGE, which sparse_sampled leaves out): on the Switch only
@@ -520,7 +550,7 @@ static int sparse_sampled(const tex_t *t, const vka_fmt *f) {   // a sparse pool
 // note: 8-26 MB mapped each), 3.4 GB as dense images. A residency image from level 0 (the game renders into it), its tiles bound behind the mapped pages and nothing uploaded (sparse_bind)
 static int sparse_gpu(const tex_t *t, const vka_fmt *f) {
     const nvn_texdesc *d = &t->d;
-    return t->mem && t->pool && (d->flags & NVN_TEXTURE_FLAGS_SPARSE) && (d->flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)) && pool_sparse(t->pool) && d->samples <= 1
+    return !f->bc_dec && t->mem && t->pool && (d->flags & NVN_TEXTURE_FLAGS_SPARSE) && (d->flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)) && pool_sparse(t->pool) && d->samples <= 1
         && f->kind < 3 && (d->target == NVN_TEXTURE_TARGET_2D || d->target == NVN_TEXTURE_TARGET_2D_ARRAY) && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
 }
 static int sparse_levels_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_SPARSE_LEVELS"); on = !e || atoi(e) != 0; } return on; }
@@ -642,7 +672,10 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         VLOG("video texture serial %llu %ux%u: mem=%p size=%llu is_vid=%d vstride=%u flags=%#x",
              (unsigned long long)im->serial, im->w, im->h, (const void *)im->mem, (unsigned long long)im->L.size, is_vid, im->d.stride, im->d.flags);
     }
-    if (t->pool && pool_sparse(t->pool)) im->vpool = t->pool;
+    // The CPU BC path needs the complete encoded guest range. Sparse virtual pools
+    // are intentionally rejected before image creation below; never route a decoded
+    // image through upload_sparse_parts, which operates on encoded/native formats.
+    if (t->pool && pool_sparse(t->pool) && !f->bc_dec) im->vpool = t->pool;
     im->pool = t->pool; im->pfin = nvn_pool_fin(); im->pgen = nvn_pool_live(t->pool, NULL, NULL);   // (the count first: a pool event in between is seen at the next check)
     im->cpu_vis = (t->pool && !(t->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) ? 1 : 0;
     // 1D and 1D-array textures are one-row 2D / 2D-array images, as nvn_mtl.m makes them: the translator declares every such read as a 2D one (no Dim1D in any DKB module),
@@ -654,9 +687,9 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     VkFormatFeatureFlags ff = feats(f->vk);
     VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) u |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if ((ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && !compressed(f)) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if ((ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && !guest_compressed(f)) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && !f->bc_dec) u |= VK_IMAGE_USAGE_STORAGE_BIT;
     // Views in another format: only an 8-bit / BC / ASTC UNORM image as its sRGB twin (NVN sRGB formats are stored as UNORM, and UNORM textures have sRGB views; the
     // only reinterpretation DKB's level makes). A two-entry format list instead of a bare MUTABLE_FORMAT keeps Adreno's UBWC compression on the image; every other image
     // takes views of its own format only
@@ -680,13 +713,13 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
                  fl_on ? "single-format + VK_KHR_image_format_list sRGB/UNORM twins" : "single-format only, no format lists");
         VkFormat x[VKFL_MAX];
         pthread_mutex_lock(&g_vlmu);
-        int lnx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE);
+        int lnx = f->bc_dec ? 0 : vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE);
         pthread_mutex_unlock(&g_vlmu);
         int gpu_only = (g_zwant || g_gpu_only_hint) && !res && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
         int allow_storage = VKA_ENV("DM_VK_UBWC_STORAGE", 1) != 0;
         int has_att = (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         int has_stor = (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0;
-        int comp = compressed(f);
+        int comp = guest_compressed(f);
         int umode = g_force_mutable ? 0 :
                     vkfl_ubwc2_mode(1, gpu_only, comp, has_att, allow_storage ? 0 : has_stor,
                                     (uint32_t)f->vk, (uint32_t)alt, fl_on, im->samples, lnx);
@@ -716,7 +749,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
             if (!n_on && (n_mut == 8 || n_mut == 64 || (n_mut >= 256 && !(n_mut % 256)))) ubwc2_log_stats();
         }
     } else if (ubwc == 1) {
-        if (f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
+        if (f->kind <= 2 && !f->bc_dec) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats; decoded BC keeps only its replacement and sRGB twin
         im->fl.alt = (uint32_t)alt;
         nfl = vkfl_entries(&im->fl, (uint32_t)f->vk, fls);   // (own format first, no UNDEFINED entry)
     } else {
@@ -726,7 +759,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     VkImageCreateFlags fl = nfl || im->fl.any ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     // A texture with image intent whose own format has no storage use (RGB9E5, R11G11B10 on some drivers) but a listed view format has (R32_UINT): storage use through
     // that view (EXTENDED_USAGE); views in formats without it leave storage out (vka_view)
-    if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc == 1 && f->kind <= 2)
+    if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc == 1 && f->kind <= 2 && !f->bc_dec)
         for (int k = 0; k < im->fl.nx; k++) if (feats((VkFormat)im->fl.x[k]) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { u |= VK_IMAGE_USAGE_STORAGE_BIT; fl |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; break; }
     if (!res && !is3d && !is1d && im->w == im->h && im->layers >= 6 && im->layers % 6 == 0 && im->samples == 1) fl |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     uint32_t rtw = 0, rth = 0, rtd = 0; int ntl = res ? nvn_tex_sparse_tiles(d, &rtw, &rth, &rtd) : 0;
@@ -751,7 +784,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     if (is3d && (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))) fl |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     // Zero-shared images (below): a large GPU-content image the caller makes (g_zwant: vka_tex_get, its content ST_ZERO) is made to alias the zeroed memory of its create info
     int zs = g_zwant && VKA_ENV("DM_VK_ZSHARE", 1) && vkz_candidate(t->L.size, (uint64_t)(VKA_ENVF("DM_VK_ZSHARE_MB", 4.0) * 1048576.0),
-                                                                    vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)VKA_ENVF("DM_VK_ZSHARE_MAX_MB", -1.0)), res, im->samples, is3d, compressed(f),
+                                                                    vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)VKA_ENVF("DM_VK_ZSHARE_MAX_MB", -1.0)), res, im->samples, is3d, guest_compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     VkImageType it = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -814,7 +847,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     }
     {
         unsigned pf = 0; int psp = 0; uint64_t pgen = t->pool ? nvn_pool_live(t->pool, &pf, &psp) : 0;
-        im->fam_elig = (!res && !base && !im->is_video && !im->vpool && !compressed(f) && pgen && t->mem
+        im->fam_elig = (!res && !base && !im->is_video && !im->vpool && !guest_compressed(f) && pgen && t->mem
                         && im->layers == 1
                         && vkf_candidate(1, 1, t->has_layout, pf, psp,
                                          d->flags, d->target, im->depth, im->layers, im->levels, im->samples, d->stride)) ? 1 : 0;
@@ -908,7 +941,7 @@ static int storage_sampled_content(const tex_t *t, const vka_fmt *f, unsigned pf
     static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_STORAGE_FIRST_USE", 1) != 0;
     if (!on || !t->pool) return 0;
     int nvn2 = vka_nvn2();
-    if (!vka_tc_sampled_content(nvn2, t->d.flags, pf, t->has_layout, compressed(f), f->kind, sampled, nvn2 ? 1 : mem_any_mapped(c, t))) return 0;
+    if (!vka_tc_sampled_content(nvn2, t->d.flags, pf, t->has_layout, guest_compressed(f), f->kind, sampled, nvn2 ? 1 : mem_any_mapped(c, t))) return 0;
     return !gpu_image_over(t->mem);
 }
 static uint64_t g_nvn2_first[2];   // textures taken from their storage at a first sample (storage_sampled_content): [0] with data, [1] storage all zero (tracked from zeros)
@@ -920,7 +953,7 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
     // memory where nothing is mapped (no host alias on Android), so mem_any and the other checks below must not read it
     int sp = 0; unsigned pf = 0; if (t->pool && !nvn_pool_live(t->pool, &pf, &sp)) return ST_ZERO;   // a finalized pool: its memory may be unmapped (treg_dead)
     if (sp) return sparse_sampled(t, f) ? ST_SPARSE : ST_ZERO;
-    int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0, comp = compressed(f);
+    int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0, comp = guest_compressed(f);
     int is_vid = t->mem && dm_codec_is_video_mem(t->mem, t->L.size, NULL);
     int want = ST_ZERO;
     if (cpuw || t->has_layout) want = ST_TRACK;
@@ -1385,7 +1418,7 @@ static size_t linear_stride(const nvn_texdesc *d, uint32_t fallback_stride, size
 // 1024x8192 R8: the whole 8 MB was deswizzled and copied each time a glyph was rasterized into it). 0 = not such a texture (the caller uploads all of it)
 static int upload_rows_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, size_t lo, size_t hi) {
     const nvn_texdesc *d = &t->d; const vka_fmt *f = &im->f;
-    if (!(im->is_video || (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) || im->levels > 1 || im->layers > 1 || im->depth > 1 || f->kind >= 3) return 0;
+    if (f->bc_dec || !(im->is_video || (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) || im->levels > 1 || im->layers > 1 || im->depth > 1 || f->kind >= 3) return 0;
     uint32_t bx = (im->w + f->bw - 1) / f->bw, by = (im->h + f->bh - 1) / f->bh; size_t pitch = (size_t)bx * f->bpb, st = linear_stride(d, im->d.stride, pitch);
     if (st < pitch) return 0;
     uint32_t r0 = (uint32_t)(lo / st), r1 = (uint32_t)((hi + st - 1) / st); if (r1 > by) r1 = by;
@@ -1409,7 +1442,7 @@ static int upload_rows_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, 
 // texture again. 0 = not such a texture, or content the GPU has pending writes over (the caller uploads all of it)
 static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, size_t lo, size_t hi, uint64_t old, int force_range) {
     const nvn_texdesc *d = &t->d; const vka_fmt *f = &im->f;
-    if (!VKA_ENV("DM_VK_BANDS", 1) || im->vpool || im->m.z || im->is_video || vka_nan_on() || f->kind >= 3 || d->target == NVN_TEXTURE_TARGET_3D || im->depth > 1 ||
+    if (f->bc_dec || !VKA_ENV("DM_VK_BANDS", 1) || im->vpool || im->m.z || im->is_video || vka_nan_on() || f->kind >= 3 || d->target == NVN_TEXTURE_TARGET_3D || im->depth > 1 ||
         (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || im->L.size < (1u << 20)) return 0;
     uint64_t seen; uint8_t *c = gw_content(t->mem, t->L.size, &seen);
     if (c) { free(c); return 0; }
@@ -1935,7 +1968,7 @@ static int img_kind(const vka_img *im) {
     if (im->gpu_owned) return IK_GPU;
     if (im->m.z) return IK_ZERO_SHARED;
     if (im->mode == ST_SPARSE || im->rs) return IK_SPARSE;
-    if (im->mode == ST_TRACK || im->mode == ST_FILL) return im->f.bw > 1 ? IK_BC : IK_RAW;
+    if (im->mode == ST_TRACK || im->mode == ST_FILL) return guest_compressed(&im->f) ? IK_BC : IK_RAW;
     return IK_CLEARED;
 }
 // Whether the prune would skip this image for the working set, with the switches in force: what makes IR_WS (vktl_skip_ws, the same predicate the prune loop calls)
@@ -2047,8 +2080,8 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
     g_st_up[ST_ZERO]++;
     VkImageSubresourceRange rg = {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     if (im->f.kind >= 3) { VkClearDepthStencilValue z = {0, 0}; vk.vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
-    else if (!compressed(&im->f)) { VkClearColorValue z = {{0}}; vk.vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
-    else if (t->mem) { im->from_mem = 1; upload_fill(im, t, cb); cb = vka_up_cur(cb); }   // a compressed texture with no data yet: its storage (zeros) is a valid block pattern; Vulkan cannot clear it
+    else if (!compressed(&im->f) && !im->f.bc_dec) { VkClearColorValue z = {{0}}; vk.vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
+    else if (t->mem) { im->from_mem = 1; upload_fill(im, t, cb); cb = vka_up_cur(cb); }   // compressed guest storage, including a decoded-BC replacement: upload even when the mode saw only zero bytes
     if (cb) vka_barrier(cb);
 }
 
@@ -2347,7 +2380,7 @@ static vka_img *level_child(const tex_t *t, const vka_fmt *f) {
         if (!off || off > (uintptr_t)t->mem) continue;
         const uint8_t *pm = t->mem - off; int lk; unsigned kk = 0;
         for (vka_img *p = live_first(pm, &lk); p; p = live_next(p, pm, &lk)) {
-            if (p->par || p->base || p->rs || p->soft || p->m.z || p->is_video || p->pdead || img_pool_dead(p) || p->f.vk != f->vk || p->layers != 1 || p->samples != 1 ||
+            if (p->par || p->base || p->rs || p->soft || p->m.z || p->is_video || p->pdead || img_pool_dead(p) || p->f.vk != f->vk || p->f.bc_dec != f->bc_dec || p->layers != 1 || p->samples != 1 ||
                 k + cn > p->levels || !nvn_tex_level_of(&p->d, &t->d, off, &kk) || kk != k) continue;
             vka_img *c = calloc(1, sizeof *c);
             if (!c) return NULL;
@@ -2427,7 +2460,7 @@ static vka_img *bc_storage_alias(vka_img *bc, int cls, VkCommandBuffer cb) {
         bc_alias_drop(bc);   // the image was remade (or the shader asks for another class): the old alias is stale
     }
     tex_t t = {0};
-    t.serial = bc->serial; t.mem = bc->mem; t.d = bc->d;
+    t.serial = bc->serial; t.mem = (uint8_t *)bc->mem; t.d = bc->d;
     t.d.format = fmt; t.d.flags = NVN_TEXTURE_FLAGS_IMAGE; t.d.samples = 1;
     t.d.width = aw; t.d.height = ah; t.d.stride = 0; t.d.pkg_layout = 0;
     nvn_tex_layout(&t.d, &t.L);
@@ -2529,6 +2562,23 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     }
     vka_fmt f; vka_img *im = NULL; int throttle = 0;
     if (vka_fmt_of(t->d.format, &f)) {
+        if (f.bc_dec && (t->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
+            static _Atomic int n;
+            if (atomic_fetch_add(&n, 1) < 8)
+                VRED("texture serial %llu format %#x: CPU BC fallback is sampled-only (storage, render-target or GPU-writeback flags %#x); texture is left unbound", (unsigned long long)t->serial, t->d.format, t->d.flags);
+            pthread_mutex_unlock(&g_tmu);
+            return NULL;
+        }
+        // The sparse uploader gathers encoded blocks through the pool page table. It
+        // cannot feed the CPU decoder's dense replacement image yet, so fail closed
+        // rather than dereferencing a sparse virtual address as ordinary storage.
+        if (f.bc_dec && ((t->pool && pool_sparse(t->pool)) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE))) {
+            static _Atomic int n;
+            if (atomic_fetch_add(&n, 1) < 8)
+                VRED("texture serial %llu format %#x: CPU BC fallback does not support sparse virtual-pool storage; texture is left unbound", (unsigned long long)t->serial, t->d.format);
+            pthread_mutex_unlock(&g_tmu);
+            return NULL;
+        }
         // An image whose pool was finalized (img_pool_dead) holds that pool's content. One the GPU drew is taken over by a new texture of the same storage and shape (the GPU
         // draws it again, and a large depth buffer is not made twice), but not one whose content came from the storage: the new pool's storage is the new texture's content,
         // and its pages were never protected for that image, so its tracking would not see the CPU's writes there and it kept the old pool's texels (tiles of the scene
@@ -2699,7 +2749,7 @@ VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAsp
     int listed = img_lists(im, fmt) || fmt == raw_unorm_twin(im->f.vk);
     if (!listed) {   // a format outside the image's format list (img_create): its own format instead; the pair is learned for the images made from now on (Learned view formats)
         int learned = 0;   // (only uncompressed colour formats of one texel size: vl_learn checks the pair)
-        if (im->f.kind <= 2 && !compressed(&im->f)) { pthread_mutex_lock(&g_vlmu); learned = vl_learn(im->f.vk, fmt, im->w, im->h); pthread_mutex_unlock(&g_vlmu); }
+        if (im->f.kind <= 2 && !guest_compressed(&im->f)) { pthread_mutex_lock(&g_vlmu); learned = vl_learn(im->f.vk, fmt, im->w, im->h); pthread_mutex_unlock(&g_vlmu); }
         if (learned)
             VLOG("image VkFormat %d (NVN %#x, %ux%u) asked for a view as VkFormat %d, which its format list does not have: viewed in its own format; learned (images of this format and size made from now on, and in the next runs, take it)", im->f.vk, im->d.format, im->w, im->h, fmt);
         else { static struct { VkFormat a, b; } seen[32]; static int ns; int k = 0;
@@ -2779,7 +2829,7 @@ static int up_parallel(up_part *p, uint32_t n, int *fail) {
 static int upload_mt(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *nbytes) {
     const nvn_texdesc *d = &t->d; const vka_fmt *f = &im->f;
     int is3d = d->target == NVN_TEXTURE_TARGET_3D;
-    if (vka_nan_on() || im->is_video || (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || f->kind >= 3) return 0;
+    if (f->bc_dec || vka_nan_on() || im->is_video || (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || f->kind >= 3) return 0;
     uint64_t total = 0; uint32_t npieces = im->levels * im->layers;
     for (uint32_t lv = 0; lv < im->levels; lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = is3d ? (im->depth >> lv ? im->depth >> lv : 1) : 1;
@@ -2886,8 +2936,11 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
     uint8_t *part = NULL; const uint8_t *src = t->mem;
     for (uint32_t lv = 0; lv < (linear ? 1 : im->levels); lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = is3d ? (im->depth >> lv ? im->depth >> lv : 1) : 1;
-        uint32_t bx = (w + f->bw - 1) / f->bw, by = (h + f->bh - 1) / f->bh;
-        size_t pitch = (size_t)bx * f->bpb, piece = pitch * by * z;
+        uint32_t bx = f->bc_dec ? (w + 3) / 4 : (w + f->bw - 1) / f->bw;
+        uint32_t by = f->bc_dec ? (h + 3) / 4 : (h + f->bh - 1) / f->bh;
+        size_t pitch = (size_t)bx * (f->bc_dec ? f->bc_guest_bpb : f->bpb), piece = pitch * by * z;
+        vka_bc_info bci;
+        if (f->bc_dec && (!vka_bc_info_of(d->format, &bci) || bci.kind != f->bc_dec)) { VRED_ONCE("texture serial %llu format %#x: BC decoder metadata is inconsistent", (unsigned long long)t->serial, d->format); free(part); return; }
         for (uint32_t ly = 0; ly < (linear ? 1 : im->layers); ly++) {
             vka_span s; if (!vka_scratch(piece, 16, &s)) { free(part); return; }
             if (linear) { size_t st = linear_stride(d, im->d.stride, pitch); for (uint32_t y = 0; y < by; y++) memcpy(s.ptr + y * pitch, src + y * st, pitch); }
@@ -2901,7 +2954,18 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                 }
                 static _Atomic int nz; if (zb && atomic_fetch_add(&nz, 1) < 64) VLOG("NaN scan: upload of serial %llu format %#x level %u layer %u: %llu of %llu blocks all zero (storage %p)", (unsigned long long)t->serial, d->format, lv, ly, (unsigned long long)zb, (unsigned long long)nb, (const void *)t->mem);
             }
-            VkBufferImageCopy c = {s.off, bx * f->bw, by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+            vka_span upload = s; size_t upload_bytes = piece;
+            if (f->bc_dec) {
+                size_t decoded = (size_t)w * h * z * f->bpb;
+                if (!vka_scratch(decoded, 16, &upload)) { free(part); return; }
+                vka_bc_decode(&bci, s.ptr, pitch, w, h, z, upload.ptr);
+                upload_bytes = decoded;
+                static _Atomic int nbc;
+                if (atomic_fetch_add(&nbc, 1) < 8)
+                    VLOG("BC fallback upload: serial %llu format %#x level %u layer %u: %zu encoded -> %zu decoded bytes, VkFormat %d",
+                         (unsigned long long)t->serial, d->format, lv, ly, piece, decoded, f->vk);
+            }
+            VkBufferImageCopy c = {upload.off, f->bc_dec ? w : bx * f->bw, f->bc_dec ? h : by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             if (lv == 0 && ly == 0 && vka_r8_match_t(t)) {   // A2 diagnostic: matching R8 + LINEAR, no hardcoded serials
                 static _Atomic int movie_r8_up_n;
                 if (atomic_fetch_add(&movie_r8_up_n, 1) < 12) {   // first 12 upload logs per run
@@ -2927,8 +2991,8 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                          cg, scrnz, cg ? cfirst : "");
                 }
             }
-            vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-            bytes += piece;
+            vk.vkCmdCopyBufferToImage(cb, upload.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            bytes += upload_bytes;
             if (!(cb = vka_up_point(cb))) { free(part); *nbytes = bytes; return; }
         }
     }
@@ -2988,7 +3052,7 @@ static vka_img **g_wb; static int g_nwb, g_wbcap;
 static int img_wb_kind(const vka_img *im) {
     return (!VKA_ENV("DM_VK_WB_SKIP_CLEAN", 1) || im->cpu_vis) &&
            (im->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) &&
-           im->mem && im->samples == 1 && im->f.kind < 3 && im->f.bw == 1;
+           im->mem && im->samples == 1 && im->f.kind < 3 && !im->f.bc_dec && im->f.bw == 1;
 }
 void vka_img_written_at(vka_img *im, const char *file, int line) {
     if (!im) return;
@@ -3089,7 +3153,7 @@ static int blwb_pending_for(uint64_t serial) {
 static int blwb_eligible(const vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl, uint32_t *lw_out, uint32_t *lh_out, uint32_t *bpb_out) {
     if (!im || im->par || !im->mem || !im->cpu_vis || im->is_video || im->vpool || im->pdead) return 0;
     if (im->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) return 0;   // linear targets use the direct copy-back above
-    if (im->samples != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->f.kind >= 3 || im->f.bw != 1 || im->f.bh != 1) return 0;
+    if (im->samples != 1 || im->d.target == NVN_TEXTURE_TARGET_3D || im->f.kind >= 3 || im->f.bc_dec || im->f.bw != 1 || im->f.bh != 1) return 0;
     if (lv >= im->d.levels || !nl || l0 + nl > im->layers || im->base) return 0;
     int bw, bh, bpb = nvn_fmt_bpb(im->d.format, &bw, &bh);
     if (!bpb || bpb != im->f.bpb || bw != 1 || bh != 1) return 0;
@@ -3250,7 +3314,7 @@ void vka_tex_writeback(VkCommandBuffer cb, uint64_t fence) {
     pthread_mutex_unlock(&g_tmu);
 }
 static int copy_mirror_elig(vka_img *root, const tex_t *t) {
-    if (!root || !t || !t->mem || !root->mem || !root->cpu_vis || root->is_video || root->vpool || img_pool_dead(root) || root->gpu_owned) return 0;
+    if (!root || !t || !t->mem || !root->mem || !root->cpu_vis || root->is_video || root->vpool || root->f.bc_dec || img_pool_dead(root) || root->gpu_owned) return 0;
     if (root->samples != 1 || root->f.kind >= 3 || (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE))) return 0;
     return !dm_guest_unmapped((uintptr_t)t->mem, t->L.size);
 }
@@ -3357,7 +3421,7 @@ int vka_tex_copy_mirror_t2t(vka_img *s, const tex_t *st, unsigned sl_tex, unsign
     int elig = copy_mirror_elig(droot, dt);
     int plain = elig && !(flags & (DM_COPY_RESOLVE | NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT))
         && sr->width == dr->width && sr->height == dr->height && (sr->depth ? sr->depth : 1) == (dr->depth ? dr->depth : 1)
-        && s->f.vk == d->f.vk && s->samples == d->samples && st->mem && !sroot->gpu_owned && sroot->from_mem && !sroot->vpool && !sroot->is_video
+        && s->f.vk == d->f.vk && s->samples == d->samples && st->mem && !sroot->gpu_owned && !sroot->f.bc_dec && sroot->from_mem && !sroot->vpool && !sroot->is_video
         && !img_pool_dead(sroot) && !dm_guest_unmapped((uintptr_t)st->mem, st->L.size);
     int was_clean = plain && droot->track && droot->span && !nvn_dirty_since_span(droot->span, droot->mem, droot->L.size, droot->stamp);
     uint64_t sser = sroot->serial, dser = droot->serial;
@@ -3430,6 +3494,17 @@ void mtl_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
         return;
     }
     if (im->gpu_owned || img_pool_dead(im)) {
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
+    // WriteTexels writes encoded BC blocks into guest storage. A decoded replacement
+    // cannot consume that source region as ordinary replacement texels, so keep the
+    // storage authoritative and schedule a complete deswizzle/decode on the next
+    // prepare instead of copying block bytes into the wrong Vulkan texels.
+    if (im->f.bc_dec) {
+        im->wt = 1;
+        im->mode = ST_FILL;
+        redo_add_locked(im);
         pthread_mutex_unlock(&g_tmu);
         return;
     }
@@ -3939,7 +4014,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
 // DM_VK_IMG_UPGRADE=0: no image intent from a binding: made and kept without storage use, the binding reads as unbound (as before); live
 // need: the view format the binding asks for (UNDEFINED: the image's own); storage use through it counts (img_create: EXTENDED_USAGE)
 static int storage_able(const vka_img *im, VkFormat need) {
-    return !im->no_storage && !im->rs && VKA_ENV("DM_VK_IMG_UPGRADE", 1) && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+    return !im->no_storage && !im->rs && !im->f.bc_dec && VKA_ENV("DM_VK_IMG_UPGRADE", 1) && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
            ((feats(im->f.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || (need && (feats(need) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)));
 }
 // A texture made without NVN's IMAGE flag and then bound to a shader image slot (nvn_mtl.m image_prepare: the binding is the image intent; some engines register a texture with
@@ -3954,7 +4029,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     if ((im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && listed) return 1;
     if (im->par || im->nkids) { VRED_ONCE("texture serial %llu: a level child or its parent bound as a shader image needs remaking with storage use, which they do not take (vka_tex.c level_child): the binding reads as unbound", (unsigned long long)im->serial); return 0; }
     if (!cb || !storage_able(im, need) || im->holds > 1) return 0;
-    tex_t t = {0}; t.serial = im->serial; t.mem = im->mem; t.d = im->d; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; t.L = im->L;
+    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; t.L = im->L;
     vka_img *n = img_create(&t, &im->f, im->base);
     if (!n) return 0;
     if (need && !img_lists(n, need)) {   // the pair is not in the table (full, or DM_VK_VIEW_LEARN=0): the image stays as it is
@@ -3989,7 +4064,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
 // unlisted compatible format: recreate in-place as fully mutable (fl.any=1, no UBWC), copy existing contents, and learn the pair.
 static int img_mutable_fallback_locked(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     if (!im || im->fl.any || !need || img_lists(im, need) || need == raw_unorm_twin(im->f.vk)) return 1;
-    if (im->f.kind <= 2 && !compressed(&im->f)) {
+    if (im->f.kind <= 2 && !guest_compressed(&im->f)) {
         pthread_mutex_lock(&g_vlmu);
         vl_learn(im->f.vk, need, im->w, im->h);
         pthread_mutex_unlock(&g_vlmu);
@@ -4035,7 +4110,7 @@ int vka_tex_ensure_fmt(vka_img *im, VkCommandBuffer cb, VkFormat need) {
 // A shader-image binding's view format need, when it is another uncompressed format of im's texel size that im's format list lacks: the pair is learned for every size of
 // image-intent textures (vl_formats), and need is returned for the caller to remake im with it (img_storage_upgrade). UNDEFINED: none needed, or the pair cannot be listed
 static VkFormat img_view_learn_fmt(VkFormat need, vka_img *im) {
-    if (!need || need == im->f.vk || im->f.kind > 2 || compressed(&im->f)) return VK_FORMAT_UNDEFINED;
+    if (!need || need == im->f.vk || im->f.kind > 2 || guest_compressed(&im->f)) return VK_FORMAT_UNDEFINED;
     pthread_mutex_lock(&g_tmu); int listed = img_lists(im, need); pthread_mutex_unlock(&g_tmu);
     if (listed) return VK_FORMAT_UNDEFINED;
     pthread_mutex_lock(&g_vlmu);
@@ -4099,7 +4174,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     int buf_tgt = (e->has_v && e->v.set_target ? e->v.target : e->t.d.target) == NVN_TEXTURE_TARGET_BUFFER;
     int isbuf = !e->img && buf_tgt;
     int isimg = e->img || (e->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // shader-writable: an image registration, or a texture registered as one with the IMAGE flag (UE4 binds its UAVs by handle from the texture pool): also owed its storage pool slot (binding 2, or 3 for a buffer texture) alongside the sampled one
-    vka_fmt ef; int e_stor = !buf_tgt && vka_fmt_of(e->has_v && e->v.set_format ? e->v.format : e->t.d.format, &ef) && ef.kind <= 2 && (feats(ef.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);   // the format can be a storage image at all (never compressed or depth)
+    vka_fmt ef; int e_stor = !buf_tgt && vka_fmt_of(e->has_v && e->v.set_format ? e->v.format : e->t.d.format, &ef) && ef.kind <= 2 && !ef.bc_dec && (feats(ef.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);   // the format can be a storage image at all (never compressed, decoded-BC, or depth)
     // DM_VK_EAGER_TEX=1: the slot's image is made here (and uploaded) when it is not made yet. A texture a shader reads only through the pool (a bindless handle from a
     // record in a storage buffer, as agl / gsys lit materials read their lightmaps) has no other first use, and a slot written while its image is not made stays the null
     // view (reads 0) until something rewrites it (Ocarina of Time's lightmaps: black walls in Link's house). Default 0, only an image already made is named: making one for
@@ -4132,7 +4207,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     if (im && isimg && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && isimg && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && isimg) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
-    int stor_ok = im && isimg && !buf_tgt && !treg_dead(id, e) && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && im->f.kind <= 2 && (feats(im->f.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);   // binding 2 may name this image as a storage image (its storage view below); a dead registration gets the null view there too, as for view below
+    int stor_ok = im && isimg && !buf_tgt && !treg_dead(id, e) && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && im->f.kind <= 2 && !im->f.bc_dec && (feats(im->f.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);   // binding 2 may name this image as a storage image (its storage view below); a dead registration gets the null view there too, as for view below
     if (im && !e->img && !im->fl.any) { VkFormat vfk = view_fmt(e, im).vk; if (!img_lists(im, vfk)) vka_tex_ensure_fmt(im, cb, vfk); }
     VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     int tb_view = 0;
@@ -4439,6 +4514,13 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // target's r32ui binding was given an RGBA8_UINT view (no atomics, not the shader's declared format) and an RGB9E5 one nothing
     vka_fmt vf = view_fmt(&e, im);
     int want = dim & DMSH_VK_DIM_SINT ? 2 : dim & DMSH_VK_DIM_UINT ? 1 : 0, have = tex_fmt_class(vf, e.t.stencil || (e.has_v && e.v.set_dsmode && e.v.dsmode));
+    // The fallback image contains decoded texels, not the encoded block words a
+    // storage/integer binding expects. Keep those uses unbound rather than exposing
+    // an apparently valid but semantically unrelated R8/RGBA8 class view.
+    if (im->f.bc_dec && (storage || want != 0)) {
+        pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu);
+        return VK_NULL_HANDLE;
+    }
     VkFormat ovr = VK_FORMAT_UNDEFINED;
     int aliased = 0;
     // A game may bind a BC texture to an image slot as a storage image, or, in a block compressor, as an integer sampled image of its block words. Vulkan has no
@@ -4493,7 +4575,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     VkImageView sv = VK_NULL_HANDLE; int bind_view = VKA_ENV("DM_VK_POOL_SLOT_BIND", 0) != 0;
     if (g_set && vw && !force && !aliased && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, 0, VK_FORMAT_UNDEFINED);
     VkImageView sv2 = VK_NULL_HANDLE;
-    if (g_set && id > 0 && !e0.img && isimg0 && vw && !force && !aliased && !im->m.z && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && im->f.kind <= 2 && (feats(im->f.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+    if (g_set && id > 0 && !e0.img && isimg0 && vw && !force && !aliased && !im->m.z && (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && im->f.kind <= 2 && !im->f.bc_dec && (feats(im->f.vk) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
         (e0.has_v && e0.v.set_target ? e0.v.target : e0.t.d.target) != NVN_TEXTURE_TARGET_BUFFER && id < (int)g_nimg_slots)
         sv2 = view_of(&e0, im, -1, 1, VK_FORMAT_UNDEFINED);   // the storage slot's view alongside the sampled one: identity swizzle, the image's own format (only an image prepare already owned/upgraded outside any pass: !m.z and storage use, as above)
     pthread_mutex_lock(&g_tmu);

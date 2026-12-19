@@ -88,7 +88,10 @@ def load():
 
 
 def text(rows):
-    return HEADER_NOTE + HEAD + ''.join('\t'.join(r.get(c, '') for c in COLS) + '\n' for r in sorted(rows, key=lambda r: r['name']))
+    # Do not leave empty trailing TSV columns on disk: load() pads them back to
+    # COLS, so the canonical form remains lossless without git diff --check
+    # treating every newly seeded developer row as trailing whitespace.
+    return HEADER_NOTE + HEAD + ''.join('\t'.join(r.get(c, '') for c in COLS).rstrip('\t') + '\n' for r in sorted(rows, key=lambda r: r['name']))
 
 
 def merged():
@@ -107,8 +110,17 @@ def profile_keys():
 
 
 def java_strings():
-    out = []
-    for p in (REPO / 'android/app/src/main/java').rglob('*.java'): out.append(p.read_text(errors='replace'))
+    # Owner labels are usually passed through Tx.s(R.string.*), so the literal
+    # English label is not present in Java until resources are inlined. Keep the
+    # checker independent of the test helper by doing the small part it needs
+    # here, then append the resource values as quoted source strings.
+    out = [p.read_text(errors='replace') for p in (REPO / 'android/app/src/main/java').rglob('*.java')]
+    xml = REPO / 'android/app/src/main/res/values/strings.xml'
+    if xml.exists():
+        import html
+        for value in re.findall(r'<string name="[A-Za-z0-9_]+"[^>]*>(.*?)</string>', xml.read_text(errors='replace'), re.S):
+            value = html.unescape(value.strip()).replace("\\'", "'").replace('"', '\\\"')
+            out.append('"' + value + '"')
     return '\n'.join(out)
 
 
@@ -177,7 +189,10 @@ def problems(rows, env, keys=None, ids=None, java=None, wiki=None):
         if r['games'] and ids is not None:
             for g in r['games'].split(','):
                 if g not in ids: no(f'games names {g}, which is no dm/games folder')
-        if t == 'friendly' and wiki is not None and r['label'].lower() not in wiki.lower(): no(f'friendly label {r["label"]!r} is not named in wiki/Settings-Advanced.md')
+        # The wiki is a separate checkout in some source snapshots. When it is
+        # present, keep the friendly-label check; an absent/empty snapshot cannot
+        # prove that a label is missing.
+        if t == 'friendly' and wiki and r['label'].lower() not in wiki.lower(): no(f'friendly label {r["label"]!r} is not named in wiki/Settings-Advanced.md')
     return bad
 
 
